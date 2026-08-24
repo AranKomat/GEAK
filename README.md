@@ -15,8 +15,10 @@ sglang, and GEAK runs the full optimization loop: it finds the bottlenecks, gene
 across paths such as Triton, FlyDSL, TileLang, and HIP, and validates the speedup on the real system. What
 normally takes weeks of expert kernel engineering becomes an automated, repeatable, and self-improving process.
 
-GEAK targets AMD Instinct MI GPUs (CDNA, e.g. gfx942 / gfx950; the on-box card is auto-detected), driven by
-Claude Code and orchestrated by deterministic JS Workflows. It ships two workflows, each for a different scenario:
+GEAK targets AMD Instinct MI GPUs (CDNA, e.g. gfx942 / gfx950; the on-box card is auto-detected) and is
+orchestrated by deterministic JS Workflows. Claude Code remains the default agent host; the stable external
+E2E interface also supports a Codex compatibility host backed by the user's ChatGPT subscription. It ships two
+workflows, each for a different scenario:
 
 | Workflow | Scope | What it optimizes |
 | --- | --- | --- |
@@ -44,6 +46,7 @@ optimize a single kernel.
 - An **AMD Instinct MI GPU** (CDNA, e.g. gfx942 / gfx950), **ROCm 6+**, a profiler (`rocprof-compute` /
   `rocprofv3` / `rocprof`), Python 3.8+.
 - For E2E: a running-capable serving backend (`sglang` or `vllm`) and the model weights on disk.
+- For Codex E2E mode: Node.js 18+ and a current Codex CLI authenticated with ChatGPT.
 
 > **⚠️ Build your kernel environment first.** GEAK does **not** install the toolchains your kernels
 > need (e.g. PyTorch, Triton, FlyDSL, hipBLASLt) — these differ per kernel. Set up and verify the
@@ -51,14 +54,21 @@ optimize a single kernel.
 
 ### 2. Set up
 
-Installing GEAK does three things: installs the `geak` Python package + deps, clones the GEAK repo, and installs
-the Claude Code CLI. By default the repo lands in `./GEAK` under the directory you run the command from (override
-the location with `GEAK_HOME`). Pick either method — both end up the same:
+Installing GEAK does three things: installs the `geak` Python package + deps, clones the GEAK repo, and prepares
+the selected agent CLI. Claude is the default; set `GEAK_AGENT_PROVIDER=codex` before installation to verify
+Node 18+ and prepare Codex without installing Claude. By default the repo lands in `./GEAK` under the directory
+you run the command from (override the location with `GEAK_HOME`). Pick either method — both end up the same:
 
 **A. One-liner** — run it in the directory where you want GEAK to live:
 
 ```bash
 pip install "git+https://github.com/AMD-AGI/GEAK"
+```
+
+For Codex mode:
+
+```bash
+GEAK_AGENT_PROVIDER=codex pip install "git+https://github.com/AMD-AGI/GEAK"
 ```
 
 **B. Clone first** — if you'd rather have the checkout up front (e.g. to work on a branch):
@@ -69,7 +79,9 @@ cd GEAK
 pip install .
 ```
 
-### 3. Launch Claude Code in auto mode
+### 3. Choose the agent path
+
+#### Claude Code (default / interactive workflow entry)
 
 **Set up PATH and API access**
 
@@ -102,6 +114,38 @@ IS_SANDBOX=1 claude --dangerously-skip-permissions
 
 Then just describe what you want in natural language (examples below). Claude Code resolves the paths and
 invokes the `Workflow` tool for you.
+
+#### Codex (external E2E / Hyperloom path)
+
+Sign the Codex CLI in with ChatGPT so agent turns use subscription access, verify the active method, and select
+the provider explicitly:
+
+```bash
+codex login
+codex login status       # must report: Logged in using ChatGPT
+export GEAK_AGENT_PROVIDER=codex
+```
+
+For a remote/headless GPU worker, run `codex login --device-auth` in that worker and keep its `CODEX_HOME`
+persistent. The runtime rejects API-key authentication for this mode. Audit the mapped launch without auth,
+network, or GPU work using:
+
+```bash
+python interface/run_e2e.py /path/handoff.json /path/result.json --dry-run
+```
+
+A real GPU/server campaign needs local network/process access. Enable both
+`GEAK_CODEX_EXTERNAL_SANDBOX=1` and `GEAK_CODEX_NETWORK_ACCESS=1` only inside a
+trusted external worker; the latter retains scoped workspace-write filesystem
+permissions but still lets commands read and potentially transmit the worker's
+Codex credentials. Restrict command egress to loopback and required destinations,
+keep unrelated secrets out of the worker, and use trusted GEAK/workload sources.
+If a toolchain also needs unrestricted system writes, the same external-worker
+requirement applies.
+
+Hyperloom invokes that same stable two-JSON interface for a live run. See
+[`interface/run_e2e.md`](interface/run_e2e.md#agent-provider) for the complete provider, sandbox, writable-path,
+and concurrency configuration.
 
 ---
 
@@ -195,7 +239,7 @@ How the workflows in this repo relate to the GEAK_v3 baseline:
 |                        | GEAK v3 (baseline)                        | kernel_workflow                                                  | e2e_workflow                                                       |
 | ---------------------- | ----------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------- |
 | **Target**             | Single kernel                             | Single kernel                                                   | **Whole-model sglang/vLLM serving throughput**                    |
-| **Agent backend**      | miniswe                                   | Claude                                                          | Claude                                                            |
+| **Agent backend**      | miniswe                                   | Claude                                                          | Claude or Codex                                                    |
 | **Architecture**       | Orchestrator + parallel workers           | Hierarchical: Director → TechLead → Engineers → Merge           | e2e Director → System Architect → Profiler / Config Tuner / Kernel Extractor / e2e Integrator (wraps the kernel layer) |
 | **Iteration**          | Multi-round                               | Multi-round, budget-controlled                                  | Multi-round, Amdahl-triaged, budget-controlled                    |
 | **Orchestration**      | Python                                    | **Deterministic JS** — loop/parallelism/verification in code   | **Deterministic JS**                                              |

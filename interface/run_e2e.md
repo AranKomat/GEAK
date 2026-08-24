@@ -2,26 +2,177 @@
 
 `interface/` is the **only** surface an external orchestrator (e.g. Hyperloom)
 touches. Everything volatile about the e2e workflow (the `e2e_workflow.js` arg
-names, the Claude Code `Workflow` invocation, the `--effort ultracode`
-requirement, the SDK-vs-CLI choice) is hidden behind one command and two JSON
-files. The result schema is versioned so callers can distinguish contract
-changes while the workflow evolves internally.
+names, agent provider, Workflow runtime, model/effort settings, and CLI choice)
+is hidden behind one command and two JSON files. The result schema is versioned
+so callers can distinguish contract changes while the workflow evolves
+internally.
 
 ## Command
 
 ```bash
-python interface/run_e2e.py <handoff.json> <result.json> [--dry-run]
+python interface/run_e2e.py <handoff.json> <result.json> \
+  [--timeout-s N] [--dry-run]
 ```
 
-* Exit code `0` → `result.json.status` is `ok` or `no_gain`.
+* Exit code `0` → the interface result was emitted and its status is not
+  `error` (normally `ok` / `no_gain`; a graceful budget stop is `timeout`).
 * Exit code `1` → a crash; `result.json.status == "error"` with an `error` field.
 * Exit code `2` → bad usage / unreadable handoff.
-* `--dry-run` → print the mapped `e2e_workflow.js` args + the prompt and
-  exit `0` (no GPU work). Use this to validate the mapping in CI.
+* `--dry-run` → print the selected `agent_provider`, mapped
+  `e2e_workflow.js` args, and provider-specific launch information, then exit
+  `0`. It does not run an auth check, contact an agent service, or do GPU work.
+  (`prompt` is `null` for Codex because its runtime executes the workflow
+  directly.) Use this to validate provider selection and mapping in CI.
 
 Discovery: the installer should export `GEAK_E2E_RUNNER` pointing at this
 file (`$GEAK_ROOT/interface/run_e2e.py`) so the caller has a single
 hard-coded handle.
+
+## Agent provider
+
+`GEAK_AGENT_PROVIDER` selects the role-agent runtime:
+
+| value | behavior |
+|---|---|
+| `claude` | Default. Preserves the existing Claude Agent SDK / `claude -p` path and Claude Code's native `Workflow` host. |
+| `codex` | Runs the existing JavaScript workflow through `interface/codex_workflow_runtime.mjs`; every `agent()` turn is an ephemeral `codex exec` call with schema-checked JSON output. |
+
+The provider is explicit and fail-closed. An empty or unknown value is a usage
+error; GEAK never guesses from whatever credentials happen to be installed.
+The stable handoff/result schemas are identical for both providers.
+
+### Codex prerequisites and ChatGPT subscription login
+
+Codex mode requires:
+
+1. Node.js 18 or newer for the Workflow compatibility host.
+2. A current Codex CLI whose `codex exec --help` exposes the flags the runtime
+   needs (`--config`, `--ephemeral`, `--ignore-user-config`, `--ignore-rules`,
+   `--output-schema`, `--output-last-message`, and `--skip-git-repo-check`).
+3. A Codex login made with **ChatGPT**, not an OpenAI API key.
+
+Install/update Codex using the [official Codex CLI instructions](https://learn.chatgpt.com/docs/codex/cli),
+then authenticate in the same user account and environment that will execute
+GEAK:
+
+```bash
+codex login
+codex login status       # must report: Logged in using ChatGPT
+export GEAK_AGENT_PROVIDER=codex
+```
+
+OpenAI documents ChatGPT sign-in as subscription access and API-key sign-in as
+usage-based access in [Codex authentication](https://learn.chatgpt.com/docs/auth).
+GEAK enforces that distinction before compiling or executing workflow source:
+it runs `codex exec --help`, runs `codex login status`, requires the status to
+identify ChatGPT, and removes inherited API-key/base-URL/provider overrides
+from every Codex child. It never reads, copies, or emits the underlying token.
+
+On a headless worker, prefer the documented device flow:
+
+```bash
+codex login --device-auth
+codex login status
+```
+
+The login must exist **inside the actual GEAK worker/container**. Keep that
+worker's `CODEX_HOME` persistent if runs should reuse the login. Depending on
+Codex credential-store configuration, credentials may be stored in an OS
+keyring or in `$CODEX_HOME/auth.json`; treat `auth.json` like a password and
+never put it in an experiment directory, image layer, log, or result artifact.
+This initial implementation supports cached browser/device-flow ChatGPT login;
+it intentionally strips direct `CODEX_ACCESS_TOKEN` overrides along with API
+keys, so enterprise access-token automation is not yet a supported auth path.
+
+When installing GEAK itself, setting `GEAK_AGENT_PROVIDER=codex` makes the
+best-effort bootstrap skip Claude installation, verify Node 18+, and install
+`@openai/codex` with npm only when `codex` is absent. Authentication remains an
+explicit post-install step. Claude remains the bootstrap default.
+
+### Codex runtime configuration
+
+| environment variable | default | meaning |
+|---|---:|---|
+| `GEAK_NODE_BIN` | `node` | Node.js executable used to start the compatibility runtime. |
+| `GEAK_CODEX_BIN` | `codex` | Codex CLI executable used for preflight and agent turns. |
+| `GEAK_CODEX_MODEL` | Codex CLI default | Optional model override for all role turns. |
+| `GEAK_CODEX_EFFORT` | `high` | Reasoning effort (`low`, `medium`, `high`, `xhigh`, or `max`; GEAK's `ultracode` alias maps to `max`). |
+| `GEAK_CODEX_MAX_CONCURRENCY` | `4` | Maximum simultaneous `codex exec` processes. Logical `parallel()` ordering is preserved while excess calls wait. |
+| `GEAK_CODEX_AGENT_TIMEOUT_S` | `7200` | Default hard timeout for one Codex turn, including semaphore wait. The one-time auth/CLI preflight is covered by the top-level workflow timeout. Workflow-specified `agent.withTimeout` values take precedence. |
+| `GEAK_CODEX_SANDBOX` | `workspace-write` | Codex sandbox: `read-only`, `workspace-write`, or `danger-full-access`. |
+| `GEAK_CODEX_NETWORK_ACCESS` | `0` | Set to `1` to enable command network/local-server access with `workspace-write`. Also requires `GEAK_CODEX_EXTERNAL_SANDBOX=1`; do not enable it on a normal host. |
+| `GEAK_CODEX_ADD_DIRS` | empty | Extra writable paths, either a JSON string array or an OS-path-separator-delimited list; emitted as repeated `--add-dir`. |
+| `GEAK_CODEX_EXTERNAL_SANDBOX` | `0` | Required safety acknowledgement before command network or unrestricted execution is accepted. Set only in a trusted external worker/container sandbox. |
+| `GEAK_CODEX_BYPASS_SANDBOX` | `0` | When `1` (and the external-sandbox acknowledgement is also `1`), uses `--dangerously-bypass-approvals-and-sandbox`. |
+| `GEAK_CODEX_MAX_WORKFLOW_DEPTH` | `32` | Maximum recursive `workflow()` nesting. |
+| `GEAK_CODEX_KILL_GRACE_MS` | `1500` | SIGTERM grace period before remaining Codex process groups receive SIGKILL. |
+| `GEAK_CODEX_MAX_OUTPUT_BYTES` | `1048576` | Maximum captured stdout/stderr tail per child process. |
+
+The runtime deliberately supplies `--ignore-user-config` and `--ignore-rules`
+so local model/provider/project instructions cannot silently change GEAK's
+execution contract. Authentication still comes from the normal Codex credential
+store. It also enables Codex's automatic `KEY` / `SECRET` / `TOKEN` name filter
+for model-spawned commands and removes inherited OpenAI, Anthropic, and gateway
+credential variables from the Codex process. Set GEAK-specific variables above
+rather than relying on `config.toml`.
+
+### Sandbox and writable-directory policy
+
+The safe default is `workspace-write`. The Codex working directory is the
+run-specific `eval_dir` (falling back to `exp_root` only if necessary), so the
+GEAK source checkout is not the primary writable workspace. GEAK also supplies
+`exp_root`, `eval_dir`, the target directory containing `kernel_path`, and the
+two workflow `knowledge/learned` sinks as writable roots. Use
+`GEAK_CODEX_ADD_DIRS` only when a workload must write somewhere else, for
+example a separately mounted kernel checkout:
+
+```bash
+export GEAK_CODEX_ADD_DIRS='["/work/kernel-checkout", "/scratch/geak-cache"]'
+```
+
+Codex `workspace-write` disables command network access by default. A GEAK GPU
+run starts and probes local serving processes, so a suitably isolated worker
+may enable command network while retaining scoped filesystem writes:
+
+```bash
+export GEAK_CODEX_EXTERNAL_SANDBOX=1
+export GEAK_CODEX_NETWORK_ACCESS=1
+```
+
+This acknowledgement is mandatory because commands in `workspace-write` can
+still read the worker's Codex credential store; arbitrary command egress would
+therefore create an exfiltration path. Restrict the worker's command egress to
+loopback and explicitly required destinations. Codex's own model/auth traffic
+is managed outside the command sandbox, so it does not require broad command
+egress. Optional DRA research needs any additional destinations allowlisted.
+
+If a particular toolchain also requires system writes outside the explicit
+workspace/add-dir roots, opt in to unrestricted in-worker execution:
+
+```bash
+export GEAK_CODEX_EXTERNAL_SANDBOX=1
+export GEAK_CODEX_BYPASS_SANDBOX=1
+```
+
+Never set these merely to get past a permissions error on a normal host; add
+the narrow writable directory instead. OpenAI's [`codex exec` guidance](https://learn.chatgpt.com/docs/non-interactive-mode)
+likewise recommends least privilege and reserves full access for controlled
+environments. Without the external-sandbox acknowledgement, GEAK also rejects
+over-broad writable roots (the filesystem root, home directory, temp root, or
+the whole GEAK checkout) and requires `eval_dir` to be contained by `exp_root`.
+
+Network-enabled or unrestricted mode means model-generated commands can reach
+the worker's Codex credential store and may transmit accessible data. Use only a trusted
+GEAK checkout/workload, keep the workflow-source mount read-only where
+practical, restrict worker egress and other mounted secrets, and prefer a
+short-lived worker credential. The JavaScript compatibility host is not a
+security isolate—workflow files are trusted executable GEAK source. The outer
+sandbox is the security boundary; a container alone does not make credential
+access harmless.
+
+The outer runner starts the Node host in its own process group,
+propagates timeout/cancellation, and terminates the whole Node/Codex tree before
+falling back to GEAK's existing on-disk recovery.
 
 The fast-path artifacts live under `<exp_root>/geak_e2e_moe_int4/`
 (`baseline/`, `validation/final/`, `final/` bundle, `director_e2e_validation.json`).

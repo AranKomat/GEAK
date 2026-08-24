@@ -150,9 +150,12 @@ class EnvKnobTests(BootstrapTestCase):
         self.assertEqual(mod.REPO_URL, "https://github.com/AMD-AGI/GEAK.git")
         self.assertEqual(mod.REPO_REF, "")
         self.assertEqual(mod.GEAK_HOME, os.path.join(work, "GEAK"))
+        self.assertEqual(mod.AGENT_PROVIDER, "claude")
         self.assertEqual(mod.CLAUDE_VERSION, "latest")
         self.assertEqual(mod.CLAUDE_BIN_DIR,
                          os.path.join(self.home, ".local", "bin"))
+        self.assertEqual(mod.NODE_BIN, "node")
+        self.assertEqual(mod.CODEX_BIN, "codex")
 
     def test_every_knob_overrides_its_default(self):
         work = os.path.join(self.root, "work")
@@ -162,15 +165,28 @@ class EnvKnobTests(BootstrapTestCase):
             GEAK_REPO_URL="https://example.invalid/fork.git",
             GEAK_REF="release/v4",
             GEAK_HOME="~/checkouts/geak",
+            GEAK_AGENT_PROVIDER="CoDeX",
             CLAUDE_VERSION="2.1.177",
             CLAUDE_BIN_DIR="~/bin",
+            GEAK_NODE_BIN="~/runtimes/node",
+            GEAK_CODEX_BIN="~/bin/codex-custom",
         )
         self.assertEqual(mod.REPO_URL, "https://example.invalid/fork.git")
         self.assertEqual(mod.REPO_REF, "release/v4")
         # GEAK_HOME is expanded AND absolutised, so `~` never reaches git.
         self.assertEqual(mod.GEAK_HOME, os.path.join(self.home, "checkouts", "geak"))
+        self.assertEqual(mod.AGENT_PROVIDER, "codex")
         self.assertEqual(mod.CLAUDE_VERSION, "2.1.177")
         self.assertEqual(mod.CLAUDE_BIN_DIR, os.path.join(self.home, "bin"))
+        self.assertEqual(mod.NODE_BIN, os.path.join(self.home, "runtimes", "node"))
+        self.assertEqual(mod.CODEX_BIN,
+                         os.path.join(self.home, "bin", "codex-custom"))
+
+    def test_explicitly_empty_agent_provider_is_not_silently_defaulted(self):
+        work = os.path.join(self.root, "work")
+        os.makedirs(work)
+        mod = self.reload_bootstrap(PWD=work, GEAK_AGENT_PROVIDER="")
+        self.assertEqual(mod.AGENT_PROVIDER, "")
 
     def test_invocation_dir_prefers_pwd_over_cwd(self):
         """pip chdir's into /tmp/pip-req-build-xxxx before the hook runs, so cwd
@@ -556,6 +572,128 @@ class EnsureClaudeCodeTests(BootstrapTestCase):
         self.assertIn("CLAUDE_VERSION", err.getvalue())
 
 
+# ── step 2b: Codex Workflow host + CLI ─────────────────────────────────────
+
+class EnsureCodexCliTests(BootstrapTestCase):
+
+    def _bins(self, node="v20.18.0", *codex_versions):
+        queue = list(codex_versions)
+
+        def handler(cmd):
+            if cmd == ["node", "--version"]:
+                return 0, node
+            if cmd == ["codex", "--version"]:
+                return 0, (queue.pop(0) if queue else "")
+            return 0, ""
+
+        self.stub_run(handler)
+
+    def test_present_node_and_codex_are_left_untouched(self):
+        self.stub_which({"npm"})
+        self._bins("v20.18.0", "codex-cli 0.101.0")
+        with mock.patch.object(bootstrap, "NODE_BIN", "node"), \
+                mock.patch.object(bootstrap, "CODEX_BIN", "codex"), \
+                _captured() as (out, err):
+            bootstrap.ensure_codex_cli()
+        self.assertEqual([c[0] for c in self.calls], [
+            ["node", "--version"], ["codex", "--version"]])
+        self.assertIn("Node.js present (20.18.0) >= 18.0.0", out.getvalue())
+        self.assertIn("Codex CLI present (0.101.0)", out.getvalue())
+        self.assertEqual(err.getvalue(), "")
+
+    def test_version_probe_degrades_when_an_executable_disappears(self):
+        with mock.patch.object(bootstrap.subprocess, "run",
+                               side_effect=FileNotFoundError("gone")):
+            self.assertEqual(bootstrap._command_version("vanished"), "")
+
+    def test_missing_or_old_node_stops_before_codex_or_npm(self):
+        self.stub_which({"npm"})
+        for version, expected in [("", "Node.js not found"),
+                                  ("v16.20.2", "older than 18.0.0")]:
+            self.calls.clear()
+            self._bins(version)
+            with mock.patch.object(bootstrap, "NODE_BIN", "node"), \
+                    mock.patch.object(bootstrap, "CODEX_BIN", "codex"), \
+                    _captured() as (_, err):
+                bootstrap.ensure_codex_cli()
+            self.assertEqual([c[0] for c in self.calls], [["node", "--version"]])
+            self.assertIn(expected, err.getvalue())
+
+    def test_missing_codex_is_installed_with_npm_and_reverified(self):
+        self.stub_which({"npm"})
+        self._bins("v22.1.0", "", "codex-cli 0.102.0")
+        with mock.patch.object(bootstrap, "NODE_BIN", "node"), \
+                mock.patch.object(bootstrap, "CODEX_BIN", "codex"), \
+                _captured() as (out, err):
+            bootstrap.ensure_codex_cli()
+        self.assertEqual([c[0] for c in self.calls], [
+            ["node", "--version"],
+            ["codex", "--version"],
+            ["npm", "install", "-g", "@openai/codex"],
+            ["codex", "--version"],
+        ])
+        self.assertIn("Codex CLI installed (0.102.0)", out.getvalue())
+        self.assertIn("Codex CLI not found", err.getvalue())
+
+    def test_custom_missing_codex_path_is_never_overwritten(self):
+        custom = os.path.join(self.root, "managed", "codex")
+        self.stub_which({"npm"})
+
+        def handler(cmd):
+            if cmd == ["node", "--version"]:
+                return 0, "v20.0.0"
+            return 1, ""
+
+        self.stub_run(handler)
+        with mock.patch.object(bootstrap, "NODE_BIN", "node"), \
+                mock.patch.object(bootstrap, "CODEX_BIN", custom), \
+                _captured() as (_, err):
+            bootstrap.ensure_codex_cli()
+        self.assertFalse(any(c[0][0] == "npm" for c in self.calls))
+        self.assertIn("will not overwrite a custom path", err.getvalue())
+
+    def test_no_npm_gives_manual_official_package_command(self):
+        self.stub_which(set())
+        self._bins("v20.0.0", "")
+        with mock.patch.object(bootstrap, "NODE_BIN", "node"), \
+                mock.patch.object(bootstrap, "CODEX_BIN", "codex"), \
+                _captured() as (_, err):
+            bootstrap.ensure_codex_cli()
+        self.assertIn("npm install -g @openai/codex", err.getvalue())
+
+    def test_failed_npm_install_is_best_effort_and_actionable(self):
+        self.stub_which({"npm"})
+
+        def handler(cmd):
+            if cmd == ["node", "--version"]:
+                return 0, "v20.0.0"
+            if cmd[0] == "npm":
+                return 1, ""
+            return 0, ""
+
+        self.stub_run(handler)
+        with mock.patch.object(bootstrap, "NODE_BIN", "node"), \
+                mock.patch.object(bootstrap, "CODEX_BIN", "codex"), \
+                _captured() as (_, err):
+            self.assertIsNone(bootstrap.ensure_codex_cli())
+        self.assertIn("Codex CLI installation failed", err.getvalue())
+
+    def test_successful_npm_with_off_path_binary_warns(self):
+        self.stub_which({"npm"})
+
+        def handler(cmd):
+            if cmd == ["node", "--version"]:
+                return 0, "v20.0.0"
+            return 0, ""
+
+        self.stub_run(handler)
+        with mock.patch.object(bootstrap, "NODE_BIN", "node"), \
+                mock.patch.object(bootstrap, "CODEX_BIN", "codex"), \
+                _captured() as (_, err):
+            bootstrap.ensure_codex_cli()
+        self.assertIn("still unavailable after npm install", err.getvalue())
+
+
 # ── step 3: environment detection ───────────────────────────────────────────
 
 class CheckEnvironmentTests(BootstrapTestCase):
@@ -608,6 +746,7 @@ class PrintNextStepsTests(BootstrapTestCase):
 
     def _print(self, bin_dir, path_entries, geak_home):
         patches = [
+            mock.patch.object(bootstrap, "AGENT_PROVIDER", "claude"),
             mock.patch.object(bootstrap, "CLAUDE_BIN_DIR", bin_dir),
             mock.patch.object(bootstrap, "GEAK_HOME", geak_home),
             mock.patch.object(bootstrap, "C_CMD", ""),
@@ -652,8 +791,38 @@ class PrintNextStepsTests(BootstrapTestCase):
         self.assertIn("cd %s" % geak_home, text)
         self.assertIn("IS_SANDBOX=1 claude --dangerously-skip-permissions", text)
 
+    def test_codex_next_steps_require_chatgpt_login_and_offer_dry_run(self):
+        geak_home = os.path.join(self.root, "GEAK")
+        with mock.patch.object(bootstrap, "AGENT_PROVIDER", "codex"), \
+                mock.patch.object(bootstrap, "CODEX_BIN", "codex"), \
+                mock.patch.object(bootstrap, "GEAK_HOME", geak_home), \
+                mock.patch.object(bootstrap, "C_CMD", ""), \
+                mock.patch.object(bootstrap, "C_OFF", ""), \
+                _captured() as (out, _):
+            bootstrap.print_next_steps()
+        text = out.getvalue()
+        self.assertIn("setup complete (Codex mode)", text)
+        self.assertIn("codex login", text)
+        self.assertIn("codex login status", text)
+        self.assertIn("Logged in using ChatGPT", text)
+        self.assertIn("codex login --device-auth", text)
+        self.assertIn("export GEAK_AGENT_PROVIDER=codex", text)
+        self.assertIn("--dry-run", text)
+        self.assertIn("rejects API-key authentication", text)
+
+    def test_invalid_provider_next_steps_do_not_show_either_cli(self):
+        with mock.patch.object(bootstrap, "AGENT_PROVIDER", "codxe"), \
+                _captured() as (out, _):
+            bootstrap.print_next_steps()
+        text = out.getvalue()
+        self.assertIn("setup incomplete", text)
+        self.assertIn("expected claude or codex", text)
+        self.assertNotIn("claude --dangerously", text)
+        self.assertNotIn("codex login", text)
+
     def test_styling_wraps_the_copy_paste_commands_on_a_tty(self):
-        with mock.patch.object(bootstrap, "CLAUDE_BIN_DIR", self.root), \
+        with mock.patch.object(bootstrap, "AGENT_PROVIDER", "claude"), \
+                mock.patch.object(bootstrap, "CLAUDE_BIN_DIR", self.root), \
                 mock.patch.object(bootstrap, "GEAK_HOME", self.root), \
                 mock.patch.object(bootstrap, "C_CMD", "\033[1;32m"), \
                 mock.patch.object(bootstrap, "C_OFF", "\033[0m"), \
@@ -669,8 +838,8 @@ class MainTests(BootstrapTestCase):
 
     def _spy_steps(self):
         seen = []
-        for name in ("clone_repo", "ensure_claude_code", "check_environment",
-                     "print_next_steps"):
+        for name in ("clone_repo", "ensure_claude_code", "ensure_codex_cli",
+                     "check_environment", "print_next_steps"):
             p = mock.patch.object(bootstrap, name,
                                   lambda n=name: seen.append(n))
             p.start()
@@ -683,11 +852,37 @@ class MainTests(BootstrapTestCase):
         env.pop("GEAK_SKIP_BOOTSTRAP", None)
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(bootstrap, "GEAK_HOME", "/tmp/does/not/matter"), \
+                mock.patch.object(bootstrap, "AGENT_PROVIDER", "claude"), \
                 _captured() as (out, _):
             self.assertIsNone(bootstrap.main())
         self.assertEqual(seen, ["clone_repo", "ensure_claude_code",
                                 "check_environment", "print_next_steps"])
         self.assertIn("GEAK_HOME=/tmp/does/not/matter", out.getvalue())
+
+    def test_codex_provider_skips_claude_and_prepares_codex(self):
+        seen = self._spy_steps()
+        env = dict(os.environ)
+        env.pop("GEAK_SKIP_BOOTSTRAP", None)
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(bootstrap, "GEAK_HOME", "/tmp/does/not/matter"), \
+                mock.patch.object(bootstrap, "AGENT_PROVIDER", "codex"), \
+                _captured() as (out, _):
+            bootstrap.main()
+        self.assertEqual(seen, ["clone_repo", "ensure_codex_cli",
+                                "check_environment", "print_next_steps"])
+        self.assertIn("GEAK_AGENT_PROVIDER=codex", out.getvalue())
+
+    def test_invalid_provider_never_guesses_an_agent_cli(self):
+        seen = self._spy_steps()
+        env = dict(os.environ)
+        env.pop("GEAK_SKIP_BOOTSTRAP", None)
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(bootstrap, "AGENT_PROVIDER", "codxe"), \
+                _captured() as (_, err):
+            bootstrap.main()
+        self.assertEqual(seen, ["clone_repo", "check_environment",
+                                "print_next_steps"])
+        self.assertIn("invalid GEAK_AGENT_PROVIDER", err.getvalue())
 
     def test_geak_skip_bootstrap_suppresses_every_side_effect(self):
         """The CI / docker-image escape hatch: no clone, no installer, nothing."""
@@ -710,6 +905,7 @@ class MainTests(BootstrapTestCase):
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(bootstrap, "GEAK_HOME",
                                   os.path.join(self.root, "GEAK")), \
+                mock.patch.object(bootstrap, "AGENT_PROVIDER", "claude"), \
                 mock.patch.object(bootstrap, "CLAUDE_BIN_DIR",
                                   os.path.join(self.home, "bin")), \
                 _captured() as (out, err):
