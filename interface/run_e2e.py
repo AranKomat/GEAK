@@ -10,17 +10,18 @@ Contract (stable, see interface/run_e2e.md):
 * Maps the stable handoff fields onto ``e2e_workflow/e2e_workflow.js``
   args (this mapping is the ONLY thing that changes when the JS workflow's args
   evolve; the handoff/result JSON contract stays put).
-* Invokes the JS workflow through the Claude Code ``Workflow`` tool (the JS
-  workflow CANNOT be run with ``node`` directly — it needs the agent runtime's
-  Workflow/agent/parallel/phase primitives, which are only exposed under
-  ``--effort ultracode``). Prefers the Python ``claude_agent_sdk``; falls back
-  to the ``claude -p`` CLI.
+* Invokes the JS workflow through the agent runtime selected by
+  ``GEAK_AGENT_PROVIDER`` (``claude`` by default, or ``codex``). The Claude
+  provider uses Claude Code's native ``Workflow`` tool. The Codex provider uses
+  GEAK's Node compatibility host, which supplies the same
+  Workflow/agent/parallel/phase primitives while delegating role turns to
+  Codex.
 * Normalizes the workflow artifacts (``director_e2e_validation.json`` +
   ``baseline/bench_summary.json`` + ``final/``) into the stable ``result.json``.
 
-All Claude-SDK / ``--effort`` / args-mapping detail lives HERE, inside this
-repo, so the external caller only deals with two JSON files + one command
-path. See interface/run_e2e.md for the full contract.
+All provider / runtime / args-mapping detail lives HERE, inside this repo, so
+the external caller only deals with two JSON files + one command path. See
+interface/run_e2e.md for the full contract.
 """
 from __future__ import annotations
 
@@ -92,6 +93,27 @@ GEAK_ROOT = INTERFACE_DIR.parent
 E2E_DIR = GEAK_ROOT / "e2e_workflow"
 E2E_SCRIPT = E2E_DIR / "e2e_workflow.js"
 BENCH_SCRIPT = E2E_DIR / "scripts" / "bench_e2e.sh"
+CODEX_WORKFLOW_RUNTIME = INTERFACE_DIR / "codex_workflow_runtime.mjs"
+
+SUPPORTED_AGENT_PROVIDERS = {"claude", "codex"}
+
+
+def resolve_agent_provider(raw: str | None = None) -> str:
+    """Return the selected role-agent provider, rejecting silent fallbacks.
+
+    Provider choice is deliberately independent of whatever credentials happen
+    to be present. In particular, a misspelled ``codex`` must not silently run
+    an expensive Claude workflow (or vice versa).
+    """
+    if raw is None:
+        raw = os.environ.get("GEAK_AGENT_PROVIDER", "claude")
+    provider = str(raw).strip().lower()
+    if provider not in SUPPORTED_AGENT_PROVIDERS:
+        choices = "|".join(sorted(SUPPORTED_AGENT_PROVIDERS))
+        raise ValueError(
+            f"invalid GEAK_AGENT_PROVIDER={raw!r}; expected one of {choices}"
+        )
+    return provider
 
 # Workflow primitives are only available at this effort tier (see README).
 CLAUDE_EFFORT = os.environ.get("GEAK_CLAUDE_EFFORT", "ultracode")
@@ -1581,8 +1603,227 @@ def _invoke_via_cli(prompt: str, timeout_s: int) -> str:
     return out
 
 
-def invoke_workflow(prompt: str, timeout_s: int, eval_dir: str | None = None) -> dict:
-    """Run the JS workflow and return its parsed JSON return value."""
+def _codex_runtime_tail(label: str, value: str, limit: int = 8000) -> str:
+    """Return a bounded, labelled subprocess-output tail for diagnostics."""
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    clipped = value[-limit:]
+    prefix = f"[codex workflow runtime {label} tail]"
+    if len(clipped) != len(value):
+        prefix += f" (last {limit} chars)"
+    return f"{prefix}\n{clipped}\n"
+
+
+def _stop_codex_runtime(proc: subprocess.Popen, grace_s: float = 5.0) -> tuple[str, str]:
+    """Terminate the private runtime process group and drain its output.
+
+    The Node host owns one or more Codex children. ``start_new_session=True``
+    gives this invocation a group that cannot include the caller, so a timeout
+    or SIGTERM can clean up the whole tree without pattern-matched process
+    killing. The Node host also tracks children itself; SIGTERM gives it a
+    bounded chance to perform its more precise cleanup before SIGKILL.
+    """
+    if proc.poll() is None:
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:  # pragma: no cover - GEAK workers are currently Linux.
+                proc.terminate()
+        except ProcessLookupError:
+            pass
+    try:
+        return proc.communicate(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:  # pragma: no cover - GEAK workers are currently Linux.
+                proc.kill()
+        except ProcessLookupError:
+            pass
+        return proc.communicate()
+
+
+def _codex_agent_workspace(ps_args: dict, fallback: Path) -> Path:
+    """Resolve a scoped writable root for Codex's workspace sandbox."""
+    agent_cwd = Path(
+        str(ps_args.get("eval_dir") or ps_args.get("exp_root") or fallback)
+    ).expanduser().resolve()
+    if _env_flag("GEAK_CODEX_EXTERNAL_SANDBOX"):
+        return agent_cwd
+
+    broad_roots = {
+        Path(agent_cwd.anchor).resolve(),
+        Path.home().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+        GEAK_ROOT.resolve(),
+    }
+    if agent_cwd in broad_roots:
+        raise ValueError(
+            f"Codex workspace is too broad: {agent_cwd}. Use a scoped eval_dir, "
+            "or set GEAK_CODEX_EXTERNAL_SANDBOX=1 only inside a trusted outer "
+            "worker sandbox."
+        )
+
+    exp_value = str(ps_args.get("exp_root") or "").strip()
+    if exp_value:
+        exp_root = Path(exp_value).expanduser().resolve()
+        if exp_root in broad_roots:
+            raise ValueError(
+                f"Codex exp_root is too broad: {exp_root}. Use a scoped run directory."
+            )
+        try:
+            agent_cwd.relative_to(exp_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"Codex eval_dir must be contained by exp_root: {agent_cwd} "
+                f"(exp_root={exp_root}). Set GEAK_CODEX_EXTERNAL_SANDBOX=1 only "
+                "when an outer worker sandbox enforces the filesystem boundary."
+            ) from exc
+    return agent_cwd
+
+
+def _codex_runtime_args(ps_args: dict) -> dict:
+    """Copy mapped args and canonicalize roots before crossing into Node."""
+    runtime_args = dict(ps_args)
+    for name in ("exp_root", "eval_dir"):
+        value = str(runtime_args.get(name) or "").strip()
+        if value:
+            runtime_args[name] = str(Path(value).expanduser().resolve())
+    return runtime_args
+
+
+def _invoke_via_codex_runtime(ps_args: dict, timeout_s: int) -> dict:
+    """Execute GEAK's JS workflow with the Codex compatibility runtime."""
+    configured_node = os.environ.get("GEAK_NODE_BIN", "").strip()
+    node = shutil.which(configured_node or "node")
+    if not node:
+        requested = configured_node or "node"
+        raise RuntimeError(
+            f"Codex workflow provider requires Node.js (could not find {requested!r}); "
+            "install Node.js 18+ or set GEAK_NODE_BIN to its executable"
+        )
+    if not CODEX_WORKFLOW_RUNTIME.is_file():
+        raise RuntimeError(
+            "Codex workflow provider is unavailable: runtime entry point is missing: "
+            f"{CODEX_WORKFLOW_RUNTIME}"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="geak-codex-runtime-") as tmp:
+        tmp_dir = Path(tmp)
+        args_file = tmp_dir / "args.json"
+        result_file = tmp_dir / "result.json"
+        runtime_args = _codex_runtime_args(ps_args)
+        # Keep Codex's primary writable workspace on the run's artifact tree,
+        # not in the GEAK checkout that contains workflow source subsequently
+        # evaluated by Node. The compatibility host grants only the explicit
+        # target/artifact/knowledge-sink roots needed by the workflow.
+        agent_cwd = _codex_agent_workspace(runtime_args, tmp_dir)
+        agent_cwd.mkdir(parents=True, exist_ok=True)
+        args_file.write_text(json.dumps(runtime_args), encoding="utf-8")
+        cmd = [
+            node,
+            str(CODEX_WORKFLOW_RUNTIME),
+            "--script", str(E2E_SCRIPT),
+            "--args-file", str(args_file),
+            "--result-file", str(result_file),
+            "--cwd", str(agent_cwd),
+            "--timeout-s", str(timeout_s),
+        ]
+        runtime_env = os.environ.copy()
+        # The child snapshots this PID before any awaited startup I/O. If this
+        # launcher is hard-killed during that tiny window, Node can still detect
+        # re-parenting and tear down its detached Codex process groups.
+        runtime_env["GEAK_CODEX_LAUNCHER_PID"] = str(os.getpid())
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(GEAK_ROOT),
+            env=runtime_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = _stop_codex_runtime(proc)
+            details = _codex_runtime_tail("stderr", stderr)
+            if stdout:
+                details += _codex_runtime_tail("stdout", stdout)
+            raise TimeoutError(
+                f"Codex workflow runtime exceeded its {timeout_s}s budget"
+                + (f"\n{details.rstrip()}" if details else "")
+            ) from None
+        except BaseException:
+            # Includes the main runner's SIGTERM handler raising TimeoutError
+            # while communicate() is blocked. Never leave the Node/Codex tree
+            # behind when unwinding through recovery/emission.
+            _stop_codex_runtime(proc)
+            raise
+        finally:
+            if proc.poll() is None:
+                _stop_codex_runtime(proc)
+
+        stderr_tail = _codex_runtime_tail("stderr", stderr)
+        if stderr_tail:
+            sys.stderr.write(stderr_tail)
+        if proc.returncode != 0:
+            stdout_tail = _codex_runtime_tail("stdout", stdout)
+            details = (stderr_tail + stdout_tail).rstrip()
+            if proc.returncode == 124:
+                raise TimeoutError(
+                    f"Codex workflow runtime timed out (rc=124)"
+                    + (f"\n{details}" if details else "")
+                )
+            raise RuntimeError(
+                f"Codex workflow runtime failed (rc={proc.returncode})"
+                + (f"\n{details}" if details else "")
+            )
+        if stdout:
+            # stdout has no protocol meaning, but forwarding a bounded tail is
+            # useful when a locally modified runtime prints unexpected output.
+            sys.stderr.write(_codex_runtime_tail("stdout", stdout))
+        if not result_file.is_file():
+            raise WorkflowParseError(
+                "Codex workflow runtime exited successfully without publishing "
+                f"its result file: {result_file}"
+            )
+        try:
+            result = json.loads(result_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise WorkflowParseError(
+                f"Could not parse Codex workflow runtime result: {exc}"
+            ) from exc
+        if not isinstance(result, dict) or not result.get("eval_dir"):
+            raise WorkflowParseError(
+                "Codex workflow runtime result must be a JSON object carrying eval_dir"
+            )
+        return result
+
+
+def invoke_workflow(
+    workflow_input: str | dict,
+    timeout_s: int,
+    eval_dir: str | None = None,
+    *,
+    provider: str = "claude",
+) -> dict:
+    """Run the JS workflow and return its parsed JSON return value.
+
+    Claude consumes the top-driver prompt exactly as before. Codex consumes the
+    already-mapped workflow args directly; it does not need or receive the
+    Claude-specific prompt that asks an outer agent to call ``Workflow``.
+    """
+    provider = resolve_agent_provider(provider)
+    if provider == "codex":
+        if not isinstance(workflow_input, dict):
+            raise TypeError("Codex workflow provider requires mapped workflow args")
+        return _invoke_via_codex_runtime(workflow_input, timeout_s)
+    if not isinstance(workflow_input, str):
+        raise TypeError("Claude workflow provider requires its driver prompt")
+    prompt = workflow_input
     try:
         import claude_agent_sdk  # noqa: F401
         raw = _invoke_via_sdk(prompt, timeout_s, eval_dir)
@@ -3878,6 +4119,12 @@ def main(argv: list[str]) -> int:
         return 2
     handoff_path, result_path = Path(args[0]), Path(args[1])
 
+    try:
+        agent_provider = resolve_agent_provider()
+    except ValueError as exc:
+        sys.stderr.write(f"GEAK e2e configuration error: {exc}\n")
+        return 2
+
     h = _read_json(handoff_path)
     if not h:
         sys.stderr.write(f"empty/invalid handoff: {handoff_path}\n")
@@ -3893,10 +4140,14 @@ def main(argv: list[str]) -> int:
     bench_launcher = apply_bench_launcher(h)
     bench_protocol = apply_bench_protocol(h)
     alignment_flags = apply_alignment_flags(h)
-    prompt = build_prompt(ps_args)
+    # The Claude provider still needs an outer-agent prompt instructing it to
+    # call the proprietary Workflow tool. The Codex compatibility host executes
+    # the script directly and must receive only the mapped args object.
+    prompt = build_prompt(ps_args) if agent_provider == "claude" else None
 
     if "--dry-run" in flags:
-        print(json.dumps({"mapped_args": ps_args, "bench_client": bench_client,
+        print(json.dumps({"agent_provider": agent_provider,
+                          "mapped_args": ps_args, "bench_client": bench_client,
                           "bench_launcher": bench_launcher,
                           "magpie_launch_script": os.environ.get("MAGPIE_LAUNCH_SCRIPT", ""),
                           "magpie_launch_script_source": os.environ.get("MAGPIE_LAUNCH_SCRIPT_SOURCE", ""),
@@ -3907,7 +4158,11 @@ def main(argv: list[str]) -> int:
                           "bench_protocol": bench_protocol,
                           "alignment_flags": alignment_flags,
                           "inferencex_path": os.environ.get("INFERENCEX_PATH", ""),
-                          "prompt": prompt, "e2e_script": str(E2E_SCRIPT)}, indent=2))
+                          "prompt": prompt, "e2e_script": str(E2E_SCRIPT),
+                          "codex_workflow_runtime": (
+                              str(CODEX_WORKFLOW_RUNTIME)
+                              if agent_provider == "codex" else None
+                          )}, indent=2))
         return 0
 
     exp_root = Path(h.get("exp_root") or "")
@@ -4040,7 +4295,19 @@ def main(argv: list[str]) -> int:
     err: object = None
     err_class: str | None = None
     try:
-        wf = invoke_workflow(prompt, timeout_s, ps_args["eval_dir"])
+        if agent_provider == "codex":
+            wf = invoke_workflow(
+                ps_args,
+                timeout_s,
+                ps_args["eval_dir"],
+                provider="codex",
+            )
+        else:
+            # Preserve the established three-positional-argument Claude call
+            # contract for embedders/tests that replace invoke_workflow.
+            if prompt is None:
+                raise RuntimeError("Claude workflow prompt was not constructed")
+            wf = invoke_workflow(prompt, timeout_s, ps_args["eval_dir"])
     except Exception as e:  # scrape/crash/timeout/SIGTERM: recover from disk.
         err = e
         err_class = _classify_error(e)

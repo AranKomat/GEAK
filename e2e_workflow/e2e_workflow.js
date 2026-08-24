@@ -720,6 +720,12 @@ function agentBounded(rawPrompt, opts) {
   const prompt = withProcessSafety(rawPrompt);
   const timeoutMs = agentTimeoutFor(opts);
   if (typeof setTimeout !== 'function' || !(timeoutMs > 0)) return agent(prompt, opts);
+  // Codex's compatibility host can cancel the underlying subprocess when this
+  // guard fires. Claude's native agent has no withTimeout() method, so its
+  // established invocation remains unchanged.
+  const pending = (agent && typeof agent.withTimeout === 'function')
+    ? agent.withTimeout(prompt, opts, timeoutMs)
+    : agent(prompt, opts);
   let to;
   const guard = new Promise((resolve) => {
     to = setTimeout(() => {
@@ -728,7 +734,7 @@ function agentBounded(rawPrompt, opts) {
     }, timeoutMs);
   });
   return Promise.race([
-    agent(prompt, opts).then((r) => { clearTimeout(to); return r; }, (e) => { clearTimeout(to); throw e; }),
+    pending.then((r) => { clearTimeout(to); return r; }, (e) => { clearTimeout(to); throw e; }),
     guard,
   ]);
 }

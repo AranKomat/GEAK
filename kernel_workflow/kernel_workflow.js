@@ -147,6 +147,9 @@ async function agentT(p, o) {
   for (let attempt = 1; attempt <= AGENT_RETRIES; attempt++) {
     try {
       if (typeof setTimeout !== 'function' || !(AGENT_TIMEOUT_MS > 0)) return await agent(p, o);
+      const pending = (agent && typeof agent.withTimeout === 'function')
+        ? agent.withTimeout(p, o, AGENT_TIMEOUT_MS)
+        : agent(p, o);
       let to;
       const guard = new Promise((resolve) => {
         to = setTimeout(() => {
@@ -155,7 +158,7 @@ async function agentT(p, o) {
         }, AGENT_TIMEOUT_MS);
       });
       return await Promise.race([
-        agent(p, o).then((r) => { clearTimeout(to); return r; }, (e) => { clearTimeout(to); throw e; }),
+        pending.then((r) => { clearTimeout(to); return r; }, (e) => { clearTimeout(to); throw e; }),
         guard,
       ]);
     } catch (e) {
