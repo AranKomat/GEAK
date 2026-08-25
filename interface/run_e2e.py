@@ -1806,12 +1806,36 @@ def _codex_agent_workspace(ps_args: dict, fallback: Path) -> Path:
 
 
 def _codex_runtime_args(ps_args: dict) -> dict:
-    """Copy mapped args and canonicalize roots before crossing into Node."""
+    """Copy mapped args and canonicalize writable roots before Node.
+
+    The latest workflows default both knowledge stores beside
+    ``workflow_dir``.  Make those implicit JS defaults explicit at the
+    provider boundary so the Node host can validate, create, and grant exactly
+    those two directories to Codex's ``workspace-write`` sandbox.
+    """
     runtime_args = dict(ps_args)
     for name in ("exp_root", "eval_dir"):
         value = str(runtime_args.get(name) or "").strip()
         if value:
             runtime_args[name] = str(Path(value).expanduser().resolve())
+
+    workflow_value = str(runtime_args.get("workflow_dir") or "").strip()
+    workflow_dir = (
+        Path(workflow_value).expanduser().resolve()
+        if workflow_value else E2E_DIR.resolve()
+    )
+    kb_artifacts_value = str(runtime_args.get("kb_artifacts_dir") or "").strip()
+    kb_artifacts_dir = (
+        Path(kb_artifacts_value).expanduser().resolve()
+        if kb_artifacts_value else workflow_dir.parent / "kb_artifacts"
+    )
+    kb_store_value = str(runtime_args.get("kb_store_dir") or "").strip()
+    kb_store_dir = (
+        Path(kb_store_value).expanduser().resolve()
+        if kb_store_value else kb_artifacts_dir.parent / "kb_store_local"
+    )
+    runtime_args["kb_artifacts_dir"] = str(kb_artifacts_dir.resolve())
+    runtime_args["kb_store_dir"] = str(kb_store_dir.resolve())
     return runtime_args
 
 

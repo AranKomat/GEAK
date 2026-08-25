@@ -1,14 +1,16 @@
 ---
 myst:
     html_meta:
-        "description": "Run a GEAK v4 workflow from Claude Code: end-to-end sglang/vLLM serving-throughput optimization or single-kernel optimization, with depth modes and the accuracy gate."
-        "keywords": "GEAK, run workflow, serving throughput, single kernel, Claude Code, Workflow, sglang, vLLM, deep mode, gsm8k"
+        "description": "Run a GEAK v4 workflow with Claude Code by default, or use Codex through the external end-to-end interface."
+        "keywords": "GEAK, run workflow, serving throughput, single kernel, Claude Code, Codex, Workflow, sglang, vLLM, deep mode, gsm8k"
 ---
 
 # Run a GEAK workflow
 
-GEAK v4 runs inside Claude Code, orchestrated by deterministic JS Workflows. There is no
-`pip install` and no CLI: launch Claude Code and describe the task; it invokes the `Workflow` tool.
+GEAK v4 uses deterministic JS Workflows with two agent paths. Claude Code is the default and can
+invoke either workflow from natural language. External end-to-end callers use
+`interface/run_e2e.py`; that stable command also supports Codex when
+`GEAK_AGENT_PROVIDER=codex` is set.
 
 ## Prerequisites
 
@@ -17,23 +19,56 @@ Before running a workflow, ensure the following are in place.
 - **AMD Instinct™ MI GPU**: CDNA (gfx942 / gfx950), auto-detected.
 - **ROCm 6+** with `rocminfo` / `rocm-smi`, and a profiler (`rocprof-compute` / `rocprofv3` / `rocprof`).
 - **Python 3.8+**.
-- **Claude Code ≥ 2.1.177** (dynamic Workflow feature). Check `claude --version`.
+- **Agent runtime:** Claude Code ≥ 2.1.177 (default), or Node.js 18+ and a current Codex CLI for
+  the optional external E2E provider.
 - **For E2E:** a running-capable `sglang` or `vllm` and the model weights on disk.
 
-## Get the repo and launch Claude Code
+## Get the repo and choose an agent path
 
-Clone the GEAK repository and launch Claude Code in sandbox mode.
+Clone the GEAK repository first:
+
+```bash
+git clone https://github.com/AMD-AGI/GEAK.git && cd GEAK
+```
+
+### Claude Code (default)
+
+Update and launch Claude Code in sandbox mode:
 
 ```bash
 claude update                          # ensure Claude Code >= 2.1.177
-git clone https://github.com/AMD-AGI/GEAK.git && cd GEAK
 IS_SANDBOX=1 claude --dangerously-skip-permissions
 ```
 
 Sandbox mode auto-approves permissions, which the workflows need to run profiling, benchmark, and build
 commands.
 
-## Run a workflow (natural language)
+### Codex (external E2E provider)
+
+Codex mode is selected on the stable `run_e2e.py` interface; it does not change the handoff or result
+schema. Sign in with ChatGPT in the environment that will run GEAK:
+
+```bash
+node --version             # must be 18 or newer
+codex --version
+codex login
+codex login status         # must report: Logged in using ChatGPT
+export GEAK_AGENT_PROVIDER=codex
+```
+
+For a headless worker, use `codex login --device-auth` and keep `CODEX_HOME` persistent. API-key
+authentication is not accepted for this provider. Check the mapping without auth, network, or GPU
+work before starting a campaign:
+
+```bash
+python interface/run_e2e.py /path/handoff.json /path/result.json --dry-run
+```
+
+Run the same command without `--dry-run` for the live campaign. A GPU/server run needs deliberately
+scoped command network and filesystem permissions; see the
+[complete Codex provider and sandbox reference](../reference/run-e2e-contract.md).
+
+## Run a workflow from Claude Code (natural language)
 
 The path you give Claude Code (for example, `path_to_GEAK/e2e_workflow`) is mapped to the `workflow_dir` argument that the workflow requires. Replace `path_to_GEAK` with the absolute path to your cloned GEAK repository.
 
@@ -109,6 +144,7 @@ The Integrator then runs sampled gsm8k (5-shot, greedy, fixed seed) and accepts 
 
 ## Related topics
 
-- [Install GEAK](../install/install.md) 
-- [API reference](../reference/api-reference.md) 
+- [Install GEAK](../install/install.md)
+- [External orchestrator contract](../reference/run-e2e-contract.md)
+- [API reference](../reference/api-reference.md)
 - [Compatibility matrix](../compatibility.md)

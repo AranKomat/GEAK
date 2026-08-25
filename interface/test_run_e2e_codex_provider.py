@@ -163,6 +163,7 @@ class CodexProviderTests(unittest.TestCase):
             runtime_args = rx._codex_runtime_args({
                 "exp_root": "artifacts",
                 "eval_dir": "artifacts/eval",
+                "workflow_dir": "checkout/e2e_workflow",
                 "backend": "vllm",
             })
         finally:
@@ -172,7 +173,35 @@ class CodexProviderTests(unittest.TestCase):
             runtime_args["eval_dir"],
             str((self.tmp / "artifacts" / "eval").resolve()),
         )
+        self.assertEqual(
+            runtime_args["kb_artifacts_dir"],
+            str((self.tmp / "checkout" / "kb_artifacts").resolve()),
+        )
+        self.assertEqual(
+            runtime_args["kb_store_dir"],
+            str((self.tmp / "checkout" / "kb_store_local").resolve()),
+        )
         self.assertEqual(runtime_args["backend"], "vllm")
+
+    def test_codex_runtime_canonicalizes_explicit_knowledge_roots(self):
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(self.tmp)
+            runtime_args = rx._codex_runtime_args({
+                "workflow_dir": "checkout/e2e_workflow",
+                "kb_artifacts_dir": "state/../shared/kb_artifacts",
+                "kb_store_dir": "state/../shared/kb_store",
+            })
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(
+            runtime_args["kb_artifacts_dir"],
+            str((self.tmp / "shared" / "kb_artifacts").resolve()),
+        )
+        self.assertEqual(
+            runtime_args["kb_store_dir"],
+            str((self.tmp / "shared" / "kb_store").resolve()),
+        )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for Codex mode")
     def test_python_boundary_drives_the_real_node_runtime_offline(self):
@@ -208,11 +237,17 @@ class CodexProviderTests(unittest.TestCase):
         ), mock.patch.object(rx, "E2E_SCRIPT", workflow), \
              contextlib.redirect_stderr(io.StringIO()):
             result = rx._invoke_via_codex_runtime(
-                {"eval_dir": str(self.tmp / "eval"), "echoed": "through-node"},
+                {
+                    "eval_dir": str(self.tmp / "eval"),
+                    "workflow_dir": str(self.tmp / "checkout" / "e2e_workflow"),
+                    "echoed": "through-node",
+                },
                 10,
             )
         self.assertEqual(result["echoed"], "through-node")
         self.assertEqual(result["eval_dir"], str((self.tmp / "eval").resolve()))
+        self.assertTrue((self.tmp / "checkout" / "kb_artifacts").is_dir())
+        self.assertTrue((self.tmp / "checkout" / "kb_store_local").is_dir())
 
     def test_nonzero_runtime_error_keeps_actionable_stderr_tail(self):
         os.environ["FAKE_NODE_BEHAVIOR"] = "failure"

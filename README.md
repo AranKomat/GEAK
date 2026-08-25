@@ -143,6 +143,12 @@ keep unrelated secrets out of the worker, and use trusted GEAK/workload sources.
 If a toolchain also needs unrestricted system writes, the same external-worker
 requirement applies.
 
+On current main, Codex automatically receives only the run roots, kernel target,
+workflow learned-knowledge sinks, and the canonical `kb_artifacts` /
+`kb_store_local` directories. The vendored tuning skillset and installed package
+trees stay read-only unless the operator grants a narrow extra directory (or
+chooses unrestricted execution inside that external worker).
+
 Hyperloom invokes that same stable two-JSON interface for a live run. See
 [`interface/run_e2e.md`](interface/run_e2e.md#agent-provider) for the complete provider, sandbox, writable-path,
 and concurrency configuration.

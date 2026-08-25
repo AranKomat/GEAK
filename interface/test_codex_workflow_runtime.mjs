@@ -2,7 +2,16 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -260,6 +269,52 @@ test("rejects a broad handoff artifact root before workflow evaluation", async (
   assert.equal(await pathExists(run.resultFile), false);
 });
 
+for (const knowledgeRoot of ["kb_artifacts_dir", "kb_store_dir"]) {
+  test(`rejects a broad ${knowledgeRoot} before workflow evaluation`, async (t) => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "geak-kb-root-reject-"));
+    t.after(() => rm(tempDir, { recursive: true, force: true }));
+    const expRoot = path.join(tempDir, "artifacts");
+    const run = await runRuntime(
+      t,
+      "args_and_trace.js",
+      {
+        message: "unsafe-kb",
+        exp_root: expRoot,
+        eval_dir: path.join(expRoot, "eval"),
+        [knowledgeRoot]: path.parse(process.cwd()).root,
+      },
+      { offlineAuth: true, unsetEnv: ["GEAK_CODEX_EXTERNAL_SANDBOX"] },
+    );
+
+    assert.notEqual(run.code, 0);
+    assert.match(run.stderr, new RegExp(`args\\.${knowledgeRoot} is too broad`));
+    assert.equal(await pathExists(run.resultFile), false);
+  });
+}
+
+test("rejects a scoped-looking KB symlink that resolves to the GEAK checkout", async (t) => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "geak-kb-symlink-reject-"));
+  t.after(() => rm(tempDir, { recursive: true, force: true }));
+  const checkoutLink = path.join(tempDir, "scoped-kb");
+  await symlink(REPO_ROOT, checkoutLink, "dir");
+  const expRoot = path.join(tempDir, "artifacts");
+  const run = await runRuntime(
+    t,
+    "args_and_trace.js",
+    {
+      message: "unsafe-kb-symlink",
+      exp_root: expRoot,
+      eval_dir: path.join(expRoot, "eval"),
+      kb_artifacts_dir: checkoutLink,
+    },
+    { offlineAuth: true, unsetEnv: ["GEAK_CODEX_EXTERNAL_SANDBOX"] },
+  );
+
+  assert.notEqual(run.code, 0);
+  assert.match(run.stderr, /args\.kb_artifacts_dir is too broad/);
+  assert.equal(await pathExists(run.resultFile), false);
+});
+
 test("resolves recursive workflow paths relative to the calling workflow", async (t) => {
   const run = await runRuntime(
     t,
@@ -483,13 +538,103 @@ test("schema-bearing agent uses subscription-authenticated ephemeral Codex exec"
   const writableRoots = invocations[2].argv.flatMap((entry, index, argv) => (
     entry === "--add-dir" ? [argv[index + 1]] : []
   ));
-  assert.equal(writableRoots.includes(expRoot), true);
-  assert.equal(writableRoots.includes(evalDir), true);
+  assert.equal(writableRoots.includes(await realpath(expRoot)), true);
+  assert.equal(writableRoots.includes(await realpath(evalDir)), true);
   const configs = invocations[2].argv.flatMap((entry, index, argv) => (
     entry === "--config" ? [argv[index + 1]] : []
   ));
   assert.equal(configs.includes("shell_environment_policy.ignore_default_excludes=false"), true);
   assert.equal(configs.includes('model_reasoning_effort="low"'), true);
+});
+
+test("creates and grants latest-main KB defaults without widening tuning paths", async (t) => {
+  const fake = await makeFakeCodex(t, "chatgpt");
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "geak-kb-defaults-cwd-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const sourceRoot = path.join(cwd, "source");
+  const workflowDir = path.join(sourceRoot, "nested", "..", "e2e_workflow");
+  const expRoot = path.join(cwd, "artifacts");
+  const evalDir = path.join(expRoot, "eval");
+  const tuningDir = path.join(sourceRoot, "tuning_skillset");
+  const installedPackageDir = path.join(cwd, "venv", "site-packages");
+
+  const run = await runRuntime(
+    t,
+    "schema_agent.js",
+    {
+      subject: "kb-defaults",
+      workflow_dir: workflowDir,
+      exp_root: expRoot,
+      eval_dir: evalDir,
+      tuning_skillset_dir: tuningDir,
+      installed_package_dir: installedPackageDir,
+    },
+    {
+      cwd,
+      env: {
+        GEAK_CODEX_BIN: fake.bin,
+        FAKE_CODEX_LOG: fake.log,
+        FAKE_CODEX_AUTH: fake.authMode,
+        FAKE_EXPECT_CWD: cwd,
+      },
+    },
+  );
+
+  assert.equal(run.code, 0, run.stderr);
+  const expectedArtifacts = path.join(sourceRoot, "kb_artifacts");
+  const expectedStore = path.join(sourceRoot, "kb_store_local");
+  assert.equal(await pathExists(expectedArtifacts), true);
+  assert.equal(await pathExists(expectedStore), true);
+  const execution = (await readInvocationLog(fake.log)).find((entry) => entry.kind === "exec");
+  const writableRoots = execution.argv.flatMap((entry, index, argv) => (
+    entry === "--add-dir" ? [argv[index + 1]] : []
+  ));
+  assert.equal(writableRoots.includes(await realpath(expectedArtifacts)), true);
+  assert.equal(writableRoots.includes(await realpath(expectedStore)), true);
+  assert.equal(writableRoots.includes(tuningDir), false);
+  assert.equal(writableRoots.includes(installedPackageDir), false);
+});
+
+test("creates and grants explicit canonical KB roots", async (t) => {
+  const fake = await makeFakeCodex(t, "chatgpt");
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "geak-kb-explicit-cwd-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const expRoot = path.join(cwd, "artifacts");
+  const explicitArtifacts = path.join(cwd, "state", "nested", "..", "kb-artifacts");
+  const explicitStore = path.join(cwd, "state", "nested", "..", "kb-store");
+  const expectedArtifacts = path.resolve(explicitArtifacts);
+  const expectedStore = path.resolve(explicitStore);
+
+  const run = await runRuntime(
+    t,
+    "schema_agent.js",
+    {
+      subject: "kb-explicit",
+      exp_root: expRoot,
+      eval_dir: path.join(expRoot, "eval"),
+      kb_artifacts_dir: explicitArtifacts,
+      kb_store_dir: explicitStore,
+    },
+    {
+      cwd,
+      env: {
+        GEAK_CODEX_BIN: fake.bin,
+        FAKE_CODEX_LOG: fake.log,
+        FAKE_CODEX_AUTH: fake.authMode,
+        FAKE_EXPECT_CWD: cwd,
+      },
+    },
+  );
+
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(await pathExists(expectedArtifacts), true);
+  assert.equal(await pathExists(expectedStore), true);
+  const execution = (await readInvocationLog(fake.log)).find((entry) => entry.kind === "exec");
+  const writableRoots = execution.argv.flatMap((entry, index, argv) => (
+    entry === "--add-dir" ? [argv[index + 1]] : []
+  ));
+  assert.equal(writableRoots.includes(await realpath(expectedArtifacts)), true);
+  assert.equal(writableRoots.includes(await realpath(expectedStore)), true);
 });
 
 test("rejects an incompatible Codex CLI before an agent turn", async (t) => {

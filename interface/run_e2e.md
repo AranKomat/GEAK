@@ -121,14 +121,24 @@ rather than relying on `config.toml`.
 The safe default is `workspace-write`. The Codex working directory is the
 run-specific `eval_dir` (falling back to `exp_root` only if necessary), so the
 GEAK source checkout is not the primary writable workspace. GEAK also supplies
-`exp_root`, `eval_dir`, the target directory containing `kernel_path`, and the
-two workflow `knowledge/learned` sinks as writable roots. Use
+`exp_root`, `eval_dir`, the target directory containing `kernel_path`, the two
+workflow `knowledge/learned` sinks, and latest main's `kb_artifacts` and
+`kb_store_local` roots as writable directories. The Python boundary makes both
+implicit knowledge-store defaults absolute; the Node host validates and creates
+them before exposing them through `--add-dir`. Explicit `kb_artifacts_dir` and
+`kb_store_dir` workflow args receive the same treatment. Use
 `GEAK_CODEX_ADD_DIRS` only when a workload must write somewhere else, for
 example a separately mounted kernel checkout:
 
 ```bash
 export GEAK_CODEX_ADD_DIRS='["/work/kernel-checkout", "/scratch/geak-cache"]'
 ```
+
+The vendored `tuning_skillset` tree and installed-package trees are not made
+writable automatically. Tuning artifacts belong under `eval_dir`; if a verified
+deployment genuinely must update data in an installed package, grant only that
+specific directory with `GEAK_CODEX_ADD_DIRS`, or use unrestricted execution
+inside the trusted external worker described below.
 
 Codex `workspace-write` disables command network access by default. A GEAK GPU
 run starts and probes local serving processes, so a suitably isolated worker

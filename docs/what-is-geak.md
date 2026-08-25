@@ -1,15 +1,16 @@
 ---
 myst:
   html_meta:
-    "description": "GEAK is a multi-agent GPU performance optimizer for AMD Instinct MI GPUs. It raises sglang or vLLM serving throughput and optimizes single kernels (Triton, HIP, CK, FlyDSL), driven by deterministic JS Workflows."
-    "keywords": "GEAK, GPU kernel optimization, serving throughput, ROCm, sglang, vLLM, Triton, HIP, CK, FlyDSL, AMD Instinct, multi-agent, Workflow"
+    "description": "GEAK is a multi-agent GPU performance optimizer for AMD Instinct MI GPUs. Claude Code is the default agent runtime; the external e2e interface can also use Codex."
+    "keywords": "GEAK, GPU kernel optimization, serving throughput, ROCm, sglang, vLLM, Triton, HIP, CK, FlyDSL, AMD Instinct, Claude Code, Codex, Workflow"
 ---
 
 # What is GEAK?
 
 GEAK (Generating Efficient AI-Centric Kernels) is a multi-agent GPU performance optimizer for AMD
-Instinct™ MI GPUs (CDNA; the on-box card is auto-detected). It ships two deterministic Workflows,
-driven by Claude Code:
+Instinct™ MI GPUs (CDNA; the on-box card is auto-detected). It ships two deterministic Workflows.
+Claude Code drives them by default; for external end-to-end runs, `interface/run_e2e.py` can instead
+use Codex when `GEAK_AGENT_PROVIDER=codex` is set:
 
 | Workflow | Scope | What it optimizes |
 | --- | --- | --- |
@@ -24,7 +25,9 @@ fixing. To speed up a single kernel, use `kernel_workflow` directly.
 
 Control flow — the budget loop, parallel fan-out, verification, and stop conditions — is deterministic
 JS in `e2e_workflow.js` / `kernel_workflow.js`. LLM agents are invoked only for judgment (analysis,
-strategy, kernel authoring). This makes runs reliable and reproducible.
+strategy, kernel authoring). Claude Code supplies the native Workflow host; the Codex provider supplies
+a compatible Node.js host and delegates each role turn to `codex exec`. This keeps the workflow and
+handoff/result contracts the same across providers.
 
 ### e2e_workflow (whole-model serving)
 
@@ -59,7 +62,8 @@ against an immutable correctness oracle before it is accepted.
 
 ## Related topics
 
-- [Install GEAK](install/install.md): set up the environment and Claude Code.
+- [Install GEAK](install/install.md): set up Claude Code or the optional Codex provider.
 - [Run a workflow](how-to/run-agent.md): invoke a workflow from Claude Code or the `run_e2e.py` interface.
+- [Provider and sandbox reference](reference/run-e2e-contract.md): Codex login, runtime, and writable-path configuration.
 - [GEAK pipeline](conceptual/geak-pipeline.md): the phases of an end-to-end run.
 - [Reference](reference/api-reference.md): Workflow arguments, the integration contract, and run artifacts.

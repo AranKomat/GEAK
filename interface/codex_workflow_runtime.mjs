@@ -10,7 +10,7 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -519,8 +519,25 @@ function writableTargetDirectory(value) {
   }
 }
 
-function scopedWritableDirectory(value, externalSandbox, label) {
+function canonicalizeExistingPrefix(value) {
   const absolute = path.resolve(String(value));
+  const missingSegments = [];
+  let cursor = absolute;
+  while (true) {
+    try {
+      return path.join(realpathSync(cursor), ...missingSegments.reverse());
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return absolute;
+      missingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function scopedWritableDirectory(value, externalSandbox, label) {
+  const absolute = canonicalizeExistingPrefix(value);
   if (externalSandbox) return absolute;
   const filesystemRoot = path.parse(absolute).root;
   const segments = path.relative(filesystemRoot, absolute)
@@ -528,9 +545,9 @@ function scopedWritableDirectory(value, externalSandbox, label) {
     .filter(Boolean);
   const forbidden = new Set([
     filesystemRoot,
-    path.resolve(os.homedir()),
-    path.resolve(os.tmpdir()),
-    path.resolve(GEAK_CHECKOUT_ROOT),
+    canonicalizeExistingPrefix(os.homedir()),
+    canonicalizeExistingPrefix(os.tmpdir()),
+    canonicalizeExistingPrefix(GEAK_CHECKOUT_ROOT),
   ]);
   if (forbidden.has(absolute) || segments.length <= 1) {
     throw new Error(
@@ -542,13 +559,72 @@ function scopedWritableDirectory(value, externalSandbox, label) {
   return absolute;
 }
 
-function validateWorkflowArtifactRoots(workflowArgs, env) {
+function resolveConfiguredPath(value, baseDirectory = process.cwd()) {
+  const text = String(value).trim();
+  const expanded = text === "~"
+    ? os.homedir()
+    : text.startsWith(`~${path.sep}`)
+      ? path.join(os.homedir(), text.slice(2))
+      : text;
+  return canonicalizeExistingPrefix(path.resolve(baseDirectory, expanded));
+}
+
+/** Canonicalize writable roots and materialize the latest workflow's KB defaults. */
+export function normalizeWorkflowArtifactRoots(workflowArgs, baseDirectory = process.cwd()) {
+  if (workflowArgs == null || typeof workflowArgs !== "object" || Array.isArray(workflowArgs)) {
+    throw new Error("workflow args must be a JSON object");
+  }
+  const normalized = { ...workflowArgs };
+  for (const name of ["exp_root", "eval_dir", "kb_artifacts_dir", "kb_store_dir"]) {
+    const value = normalized[name];
+    if (value == null || (typeof value === "string" && !value.trim())) {
+      delete normalized[name];
+      continue;
+    }
+    if (typeof value !== "string") {
+      throw new Error(`args.${name} must be a path string`);
+    }
+    normalized[name] = resolveConfiguredPath(value, baseDirectory);
+  }
+
+  const workflowValue = normalized.workflow_dir;
+  if (workflowValue != null && typeof workflowValue !== "string") {
+    throw new Error("args.workflow_dir must be a path string");
+  }
+  const workflowDir = typeof workflowValue === "string" && workflowValue.trim()
+    ? resolveConfiguredPath(workflowValue, baseDirectory)
+    : null;
+  if (!normalized.kb_artifacts_dir && workflowDir) {
+    normalized.kb_artifacts_dir = path.join(path.dirname(workflowDir), "kb_artifacts");
+  }
+  if (!normalized.kb_store_dir && normalized.kb_artifacts_dir) {
+    normalized.kb_store_dir = path.join(
+      path.dirname(normalized.kb_artifacts_dir),
+      "kb_store_local",
+    );
+  }
+  return normalized;
+}
+
+export function validateWorkflowArtifactRoots(workflowArgs, env = process.env) {
   const externalSandbox = envFlag(env.GEAK_CODEX_EXTERNAL_SANDBOX, false);
   const expRoot = typeof workflowArgs.exp_root === "string" && workflowArgs.exp_root.trim()
     ? scopedWritableDirectory(workflowArgs.exp_root, externalSandbox, "args.exp_root")
     : null;
   const evalDir = typeof workflowArgs.eval_dir === "string" && workflowArgs.eval_dir.trim()
     ? scopedWritableDirectory(workflowArgs.eval_dir, externalSandbox, "args.eval_dir")
+    : null;
+  const kbArtifactsDir = typeof workflowArgs.kb_artifacts_dir === "string"
+      && workflowArgs.kb_artifacts_dir.trim()
+    ? scopedWritableDirectory(
+      workflowArgs.kb_artifacts_dir,
+      externalSandbox,
+      "args.kb_artifacts_dir",
+    )
+    : null;
+  const kbStoreDir = typeof workflowArgs.kb_store_dir === "string"
+      && workflowArgs.kb_store_dir.trim()
+    ? scopedWritableDirectory(workflowArgs.kb_store_dir, externalSandbox, "args.kb_store_dir")
     : null;
   if (expRoot && evalDir && !externalSandbox) {
     const relative = path.relative(expRoot, evalDir);
@@ -560,6 +636,7 @@ function validateWorkflowArtifactRoots(workflowArgs, env) {
       );
     }
   }
+  return { expRoot, evalDir, kbArtifactsDir, kbStoreDir };
 }
 
 function normalizeSchema(schema) {
@@ -1079,6 +1156,8 @@ export function createWorkflowRuntime(options = {}) {
     additionalDirectories: options.additionalDirectories ?? [
       options.args?.exp_root,
       options.args?.eval_dir,
+      options.args?.kb_artifacts_dir,
+      options.args?.kb_store_dir,
       writableTargetDirectory(options.args?.kernel_path),
       options.args?.workflow_dir
         ? path.join(path.resolve(options.args.workflow_dir), "knowledge", "learned")
@@ -1303,7 +1382,17 @@ export async function executeWorkflowScript(options) {
   if (timeoutMs != null && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
     throw new Error(`timeoutMs must be positive (received ${options.timeoutMs})`);
   }
-  const runtime = createWorkflowRuntime(options);
+  const workflowArgs = normalizeWorkflowArtifactRoots(options.args ?? {});
+  const writableRoots = validateWorkflowArtifactRoots(
+    workflowArgs,
+    options.env ?? process.env,
+  );
+  // Codex validates --add-dir arguments before the first role turn. Create the
+  // run and latest-main knowledge roots up front so a fresh checkout works.
+  for (const candidate of Object.values(writableRoots)) {
+    if (candidate) await mkdir(candidate, { recursive: true });
+  }
+  const runtime = createWorkflowRuntime({ ...options, args: workflowArgs });
   let timeout;
   if (timeoutMs != null) {
     timeout = nativeSetTimeout(() => runtime.abort(new RuntimeAbortError(
@@ -1314,7 +1403,7 @@ export async function executeWorkflowScript(options) {
   }
   try {
     return await Promise.race([
-      runtime.execute(options.scriptPath, options.args ?? {}),
+      runtime.execute(options.scriptPath, workflowArgs),
       abortPromise(runtime.signal),
     ]);
   } finally {
@@ -1454,14 +1543,6 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
     if (workflowArgs == null || typeof workflowArgs !== "object" || Array.isArray(workflowArgs)) {
       throw new Error("--args-file must contain a JSON object");
-    }
-    validateWorkflowArtifactRoots(workflowArgs, env);
-    // `workspace-write` needs the externally-owned GEAK artifact roots to
-    // exist before Codex receives them through --add-dir.
-    for (const candidate of [workflowArgs.exp_root, workflowArgs.eval_dir]) {
-      if (typeof candidate === "string" && candidate.trim()) {
-        await mkdir(path.resolve(candidate), { recursive: true });
-      }
     }
     const result = await executeWorkflowScript({
       scriptPath: parsed.scriptPath,

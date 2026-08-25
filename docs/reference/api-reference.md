@@ -2,26 +2,29 @@
 myst:
     html_meta:
         "description": "GEAK v4 reference: the Workflow tool, e2e_workflow and kernel_workflow arguments, helper scripts, the external-orchestrator contract, and run artifacts."
-        "keywords": "GEAK, reference, Workflow, e2e_workflow, kernel_workflow, run_e2e, arguments, helper scripts, artifacts"
+        "keywords": "GEAK, reference, Workflow, e2e_workflow, kernel_workflow, run_e2e, Claude Code, Codex, arguments, helper scripts, artifacts"
 ---
 
 # GEAK API reference
 
-GEAK v4's public surface is not a CLI or a Python package. It is: the Workflow scripts
-(`e2e_workflow.js`, `kernel_workflow.js`), the helper scripts they call, and a stable
-external-orchestrator contract (`interface/run_e2e.py`). For walkthroughs see
+GEAK v4's operational surface is the Workflow scripts (`e2e_workflow.js`,
+`kernel_workflow.js`), the helper scripts they call, and the stable external-orchestrator command
+`interface/run_e2e.py`. The small Python package bootstraps a checkout and the selected agent CLI; it
+is not the optimization API. For walkthroughs see
 [Run a workflow](../how-to/run-agent.md).
 
 ## The `Workflow` tool
 
-Claude Code runs a workflow by calling:
+Claude Code, the default provider, runs a workflow by calling:
 
 ```js
 Workflow({ scriptPath: "<absolute path to *.js>", args: { /* see below */ } })
 ```
 
 `workflow_dir` is always required (a JS workflow can't read its own path). Natural-language prompts
-are mapped onto `args`; there is no config file for workflow parameters.
+are mapped onto `args`; there is no config file for workflow parameters. For external E2E runs,
+`run_e2e.py` can instead execute the same JavaScript through the Codex compatibility host when
+`GEAK_AGENT_PROVIDER=codex` is set.
 
 | Workflow | scriptPath | Purpose |
 |---|---|---|
@@ -31,7 +34,7 @@ are mapped onto `args`; there is no config file for workflow parameters.
 ## `e2e_workflow.js`
 
 `meta.name = "e2e-workflow"`. Phases:
-`Setup → Profile → Strategize → ConfigSweep → HeadKernel → Milestone → Finalize → Report → Validate`.
+`Setup → Profile → Strategize → ConfigSweep → TuningSkillset → HeadKernel → Milestone → Finalize-gate → Finalize → Report → Validate`.
 
 Owns the server, throughput metric, profiling, Amdahl triage, config/backend tuning, hot-kernel
 extraction, and reversible reintegration; recursively calls `kernel_workflow.js` per kernel.
@@ -270,16 +273,24 @@ current result schema is version 2; handoff schema 1 remains accepted, while
 schema 2 carries same-config alignment metadata.
 
 ```bash
-python interface/run_e2e.py <handoff.json> <result.json> [--dry-run]
+python interface/run_e2e.py <handoff.json> <result.json> [--timeout-s N] [--dry-run]
 ```
 
 Stable `handoff.json` fields: `model_path`, `framework` (→ `backend`), `tp`, `gpu_ids`,
 `workload{isl, osl, conc}`, `accepted_flags` / `env`, `exp_root`, `bench_client`, `bench_protocol`,
 `inferencex_path`, `raw_baseline_tput`, `orchestrator_best_tput_same_config`.
 
-Env knobs: `GEAK_CLAUDE_MODEL` (`claude-opus-4-8`), `GEAK_CLAUDE_EFFORT` (`ultracode`),
-`GEAK_E2E_TIMEOUT_S` (`43200` = 12h), `GEAK_FINAL_RESERVE_S`, `GEAK_ROOT`,
-`GEAK_EVAL_DIR`, `INFERENCEX_PATH`.
+Claude is the default provider. Set `GEAK_AGENT_PROVIDER=codex` to use Codex; that path requires
+Node.js 18+ and `codex login status` to report a ChatGPT login. API-key authentication is rejected.
+
+Common env knobs: `GEAK_AGENT_PROVIDER` (`claude`), `GEAK_E2E_TIMEOUT_S` (`43200` = 12h),
+`GEAK_FINAL_RESERVE_S`, `GEAK_ROOT`, `GEAK_EVAL_DIR`, and `INFERENCEX_PATH`.
+
+Provider knobs: Claude uses `GEAK_CLAUDE_MODEL` (`claude-opus-4-8`) and
+`GEAK_CLAUDE_EFFORT` (`ultracode`). Codex uses `GEAK_NODE_BIN` (`node`), `GEAK_CODEX_BIN`
+(`codex`), optional `GEAK_CODEX_MODEL`, and `GEAK_CODEX_EFFORT` (`high`). See the
+[external orchestrator and Codex provider contract](run-e2e-contract.md)
+for the remaining controls.
 
 `--timeout-s <seconds>` states the same wall-clock budget on the command line. When it and
 `GEAK_E2E_TIMEOUT_S` are both given the **smaller** wins (both name a real kill); `43200` applies only

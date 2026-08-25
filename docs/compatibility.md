@@ -1,20 +1,22 @@
 ---
 myst:
     html_meta:
-        "description": "Verified hardware, software, runtime, and backend combinations for GEAK 4.0.0, AMD Instinct GPUs, ROCm, Claude Code, serving backends, kernel languages, and data types."
-        "keywords": "GEAK, compatibility, ROCm, AMD Instinct, MI300X, MI355X, sglang, vLLM, Triton, HIP, CK, FlyDSL, Claude Code"
+        "description": "Verified hardware, software, agent-runtime, and backend combinations for GEAK 4.0.0, including Claude Code and the optional Codex E2E provider."
+        "keywords": "GEAK, compatibility, ROCm, AMD Instinct, MI300X, MI355X, sglang, vLLM, Triton, HIP, CK, FlyDSL, Claude Code, Codex"
 ---
 
 # GEAK compatibility matrix
 
-Verified hardware, software, runtime, and backend combinations for GEAK 4.0.0 (a Claude Code +
-JS-Workflow GPU optimizer; no pip package, no CLI). Only tested configurations are listed.
+Verified hardware, software, runtime, and backend combinations for GEAK 4.0.0. GEAK uses
+deterministic JS Workflows with Claude Code as the default agent runtime. Its stable external E2E
+command can instead use Codex when `GEAK_AGENT_PROVIDER=codex` is set. Only tested configurations are
+listed.
 
 Use the following matrix to view the compatibility and system requirements:
 
 | AMD Instinct GPU | ROCm version | Python | Ubuntu |
 |---|---|---|---|
-| MI300X, MI325X, MI355X| 6.4x, 7.0x, 7.1x, 7.2x, 10.0 | 3.8, 3.12 | 22.04, 24.04 | 
+| MI300X, MI325X, MI355X| 6.4x, 7.0x, 7.1x, 7.2x, 10.0 | 3.8, 3.12 | 22.04, 24.04 |
 
 ```{note}
 - The on-box card is auto-detected (`rocminfo` / `rocm_agent_enumerator`); `PYTORCH_ROCM_ARCH` is pinned
@@ -25,23 +27,28 @@ to the local `gfx` at build time.
 - For the Python version, the compiled artifacts in the tree are cpython-312.
 ```
 
-## Runtime — Claude Code
+## Agent runtimes
 
-| Component | Version | Notes |
+| Provider | Requirements | Invocation and defaults |
 |---|---|---|
-| Claude Code | ≥ 2.1.177 | The workflows use the dynamic Workflow (JS orchestration) feature, available only from this version. Check with `claude --version`. |
-| Launch mode | `IS_SANDBOX=1 claude --dangerously-skip-permissions` | Workflows spawn sub-agents and run profiling, benchmark, and build commands on the box, so permissions must be auto-approved. |
-| Default model | `claude-opus-4-8` | Default used by the external-orchestrator entry point (`interface/run_e2e.py`). |
-| Effort | `ultracode` | Default effort for `interface/run_e2e.py`. |
+| Claude Code (default) | Claude Code ≥ 2.1.177 and configured Claude access. | Natural-language `Workflow` invocation or `interface/run_e2e.py`. The external interface defaults to `claude-opus-4-8` and `ultracode`. |
+| Codex (external E2E) | Node.js 18+, a current Codex CLI, and `codex login status` reporting a ChatGPT login. API-key auth is rejected. | Set `GEAK_AGENT_PROVIDER=codex`, then invoke `interface/run_e2e.py`. The model follows the Codex CLI default unless `GEAK_CODEX_MODEL` is set; reasoning effort defaults to `high`. |
+
+Claude Code is normally launched as `IS_SANDBOX=1 claude --dangerously-skip-permissions` because the
+workflows spawn agents and run profiling, benchmark, and build commands. Codex uses a compatibility
+host with a scoped `workspace-write` sandbox by default. Live GPU/server campaigns need explicit
+worker network and writable-path configuration; see the
+[Codex provider reference](reference/run-e2e-contract.md).
 
 ## Invocation mode
 
 | Mode | Notes |
 |---|---|
 | Natural language → `Workflow` tool | Describe the task to Claude Code; it maps the prompt onto `Workflow({ scriptPath, args })`. |
-| Direct `Workflow` call (e2e) | `scriptPath: "<repo>/e2e_workflow/e2e_workflow.js"` | 
-| Direct `Workflow` call (single kernel) | `scriptPath: "<repo>/kernel_workflow/kernel_workflow.js"` | 
-| External orchestrator (Hyperloom) | `python interface/run_e2e.py <handoff.json> <result.json>` | 
+| Direct `Workflow` call (e2e) | `scriptPath: "<repo>/e2e_workflow/e2e_workflow.js"` |
+| Direct `Workflow` call (single kernel) | `scriptPath: "<repo>/kernel_workflow/kernel_workflow.js"` |
+| External orchestrator (Claude default) | `python interface/run_e2e.py <handoff.json> <result.json>` |
+| External orchestrator (Codex) | `GEAK_AGENT_PROVIDER=codex python interface/run_e2e.py <handoff.json> <result.json>` |
 
 ## Profilers
 
@@ -49,7 +56,7 @@ The profiler is auto-detected using a degrade ladder
 (`PROFILER_PRIORITY="rocprof-compute rocprofv3 rocprof metrix"`).
 
 - `rocprof-compute`
-- `rocprofv3` 
+- `rocprofv3`
 - `rocprof`
 - `metrix`
 
@@ -57,10 +64,10 @@ The profiler is auto-detected using a degrade ladder
 
 The serving stack is not baked in; `args.backend` selects `scripts/adapters/<backend>.sh`.
 
-| Backend | Default port | 
+| Backend | Default port |
 |---|---|
-| sglang | 30000 | 
-| vllm | 8000 | 
+| sglang | 30000 |
+| vllm | 8000 |
 
 | Bench client | Notes |
 |---|---|
@@ -80,10 +87,10 @@ The serving stack is not baked in; `args.backend` selects `scripts/adapters/<bac
 
 ## Op-backend bake-off (`op_bench.py` head kernels)
 
-- hipblaslt 
+- hipblaslt
 - rocblas or TunableOp
-- aiter 
-- triton (with `--triton-autotune`) 
+- aiter
+- triton (with `--triton-autotune`)
 
 ## Precision and data types
 
@@ -95,8 +102,7 @@ The serving stack is not baked in; `args.backend` selects `scripts/adapters/<bac
 
 ## Accuracy gate (e2e_workflow)
 
-| Gate | Requirement | 
+| Gate | Requirement |
 |---|---|
 | `none` (default) | Throughput delta + greedy output parity. |
-| `gsm8k` | Sampled gsm8k (5-shot, greedy, fixed seed) using `scripts/gsm8k_eval.py` against an OpenAI-compatible `/v1` endpoint. | 
-
+| `gsm8k` | Sampled gsm8k (5-shot, greedy, fixed seed) using `scripts/gsm8k_eval.py` against an OpenAI-compatible `/v1` endpoint. |

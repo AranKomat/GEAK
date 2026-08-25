@@ -1,32 +1,37 @@
 ---
 myst:
     html_meta:
-        "description": "External integration contract for GEAK v4: the run_e2e.py command, handoff.json and result.json schemas, TraceLens autodiscovery, and measurement alignment with Hyperloom."
-        "keywords": "GEAK, run_e2e, external orchestrator, Hyperloom, handoff.json, result.json, integration contract, kernel journey"
+        "description": "External integration contract for GEAK v4: provider selection, run_e2e.py, handoff.json and result.json, TraceLens autodiscovery, and measurement alignment."
+        "keywords": "GEAK, run_e2e, Claude Code, Codex, external orchestrator, Hyperloom, handoff.json, result.json, integration contract, kernel journey"
 ---
 
 # GEAK external orchestrator contract (`interface/run_e2e.py`)
 
 `interface/` is the only surface an external orchestrator (for example, Hyperloom)
 touches. Everything volatile about the e2e workflow (the `e2e_workflow.js` arg
-names, the Claude Code `Workflow` invocation, the `--effort ultracode`
-requirement, the SDK-vs-CLI choice) is hidden behind one command and two JSON
-files. The result schema is versioned so callers can distinguish contract
-changes while the workflow evolves internally.
+names, agent provider, Workflow host, model/effort settings, and CLI choice) is
+hidden behind one command and two JSON files. Claude Code is the default agent
+provider; Codex is selected explicitly with `GEAK_AGENT_PROVIDER=codex`. The
+result schema is versioned so callers can distinguish contract changes while
+the workflow evolves internally.
 
 ## Command
 
 Run the external orchestrator entry point as follows.
 
 ```bash
-python interface/run_e2e.py <handoff.json> <result.json> [--dry-run]
+python interface/run_e2e.py <handoff.json> <result.json> \
+  [--timeout-s N] [--dry-run]
 ```
 
-- Exit code `0`: `result.json.status` is `ok` or `no_gain`.
+- Exit code `0`: the interface result was emitted and its status is not `error`
+  (normally `ok` or `no_gain`; a graceful budget stop is `timeout`).
 - Exit code `1`: a crash; `result.json.status == "error"` with an `error` field.
 - Exit code `2`: bad usage or unreadable handoff.
-- `--dry-run`: print the mapped `e2e_workflow.js` args and the prompt and
-  exit `0` (no GPU work). Use this to validate the mapping in CI.
+- `--dry-run`: print the selected `agent_provider`, mapped `e2e_workflow.js`
+  args, and provider-specific launch information, then exit `0`. It performs no
+  auth check, agent-service call, or GPU work. The `prompt` field is `null` for
+  Codex because its compatibility host executes the workflow directly.
 
 Discovery: the installer should export `GEAK_E2E_RUNNER` pointing at this
 file (`$GEAK_ROOT/interface/run_e2e.py`) so the caller has a single
@@ -34,6 +39,32 @@ hard-coded handle.
 
 The fast-path artifacts live under `<exp_root>/geak_e2e_moe_int4/`
 (`baseline/`, `validation/final/`, `final/` bundle, `director_e2e_validation.json`).
+
+## Agent provider
+
+`GEAK_AGENT_PROVIDER` is fail-closed: its default is `claude`, while an empty or
+unknown value is a usage error.
+
+| Value | Behavior |
+|---|---|
+| `claude` | Default. Uses Claude Code's native Workflow host through the existing SDK/CLI path. |
+| `codex` | Executes the same JavaScript workflow through `interface/codex_workflow_runtime.mjs`; role turns become schema-checked, ephemeral `codex exec` calls. |
+
+Codex mode requires Node.js 18 or newer, a current Codex CLI, and
+`codex login status` reporting a ChatGPT login. The runtime rejects API-key
+authentication before workflow source executes:
+
+```bash
+codex login
+codex login status       # must report: Logged in using ChatGPT
+export GEAK_AGENT_PROVIDER=codex
+python interface/run_e2e.py <handoff.json> <result.json> --dry-run
+```
+
+Use `codex login --device-auth` on a headless worker and keep `CODEX_HOME`
+persistent there. Live GPU/server runs also need deliberately scoped network
+and writable-path configuration. The repository's `interface/run_e2e.md` lists
+every low-level runtime, sandbox, writable-directory, and concurrency control.
 
 ## `handoff.json` (caller → workflow)
 
@@ -185,16 +216,18 @@ the same-config fields are `null` and `baseline_alignment.status` is
 
 ## Handoff resilience
 
-The workflow return (the JSON object carrying `eval_dir` and `accepted_*`) is the
-only value scraped from the agent transcript. A failed scrape previously discarded
-the entire run as `workflow_parse_error` even when every artifact
+On the Claude path, the workflow return (the JSON object carrying `eval_dir` and
+`accepted_*`) is the only value scraped from the agent transcript. Codex writes
+that return through the compatibility runtime's dedicated result-file protocol
+instead. A failed Claude scrape previously discarded the entire run as
+`workflow_parse_error` even when every artifact
 (`director_e2e_validation.json`, the `final/` bundle, the measured gain) was on
 disk. `run_e2e.py` removes that fragility in four layers:
 
-1. **Robust capture** — the SDK path accumulates the full transcript (every text
+1. **Robust capture** — the Claude SDK path accumulates the full transcript (every text
    fragment from every message, including tool-result blocks), not just the last
    assistant text.
-2. **Robust extraction** — the parser scans the whole transcript for the last JSON
+2. **Robust extraction** — the Claude parser scans the whole transcript for the last JSON
    object carrying `eval_dir` (tolerates compact single-line, fenced, pretty-printed
    multi-line, and trailing prose).
 3. **On-disk sentinel** — on success the parsed return is persisted to
@@ -285,4 +318,5 @@ agents run inherits them.
 ## Related topics
 
 - [API reference](./api-reference.md): Workflow arguments and run artifacts.
-- [Run a workflow](../how-to/run-agent.md): natural-language invocation.
+- [Run a workflow](../how-to/run-agent.md): Claude and Codex invocation paths.
+- [Agent provider](#agent-provider): provider selection, authentication, and worker safety.
