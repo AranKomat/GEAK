@@ -566,12 +566,24 @@ def apply_bench_client(h: dict) -> str:
     caller's Magpie harness) when an InferenceX checkout is discoverable, else
     fall back to each backend's native client. The value is exported into the
     environment so every ``bench_e2e.sh`` invocation the agents make inherits it.
+
+    ``framework=custom`` is a scriptable workload whose backend adapter owns the
+    timed client. InferenceX only speaks the OpenAI text-serving protocol, so an
+    otherwise discoverable checkout must not displace that adapter.
     """
     requested = str(h.get("bench_client", "auto") or "auto").strip().lower()
+    framework = str(h.get("framework", "") or "").strip().lower()
     ix_path = str(h.get("inferencex_path") or os.environ.get("INFERENCEX_PATH", "")).strip()
     if ix_path:
         os.environ["INFERENCEX_PATH"] = ix_path
-    if requested == "auto":
+    if framework == "custom":
+        if requested == "inferencex":
+            sys.stderr.write(
+                "bench_client=inferencex is incompatible with framework=custom; "
+                "using the custom backend adapter instead.\n"
+            )
+        client = "native"
+    elif requested == "auto":
         client = "inferencex" if ix_path else "native"
     else:
         client = requested

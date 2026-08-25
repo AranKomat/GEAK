@@ -465,6 +465,30 @@ class TestBenchClient(_RunE2ECase):
         self.assertEqual(client, "native")
         self.assertEqual(err.getvalue(), "")
 
+    def test_auto_keeps_custom_backend_client_with_inferencex_checkout(self):
+        client = rx.apply_bench_client(
+            {
+                "framework": "custom",
+                "bench_client": "auto",
+                "inferencex_path": "/opt/inferencex",
+            }
+        )
+        self.assertEqual(client, "native")
+        self.assertEqual(os.environ["BENCH_CLIENT"], "native")
+
+    def test_explicit_inferencex_degrades_for_custom_workload(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            client = rx.apply_bench_client(
+                {
+                    "framework": "custom",
+                    "bench_client": "inferencex",
+                    "inferencex_path": "/opt/inferencex",
+                }
+            )
+        self.assertEqual(client, "native")
+        self.assertEqual(os.environ["BENCH_CLIENT"], "native")
+        self.assertIn("incompatible with framework=custom", err.getvalue())
+
 
 class TestBenchLauncher(_RunE2ECase):
     def setUp(self):
