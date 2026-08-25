@@ -626,6 +626,28 @@ class TestBenchLauncher(_RunE2ECase):
             "native",
         )
 
+    def test_absolute_custom_benchmark_script_degrades_to_native(self):
+        """Scriptable workloads carry an absolute benchmark path.
+
+        It is not an InferenceX launcher and must not be passed to ``rglob``.
+        """
+        script = self.tmp / "custom_mi300x.sh"
+        script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        recipe = self.tmp / "custom_config.with_envs.yaml"
+        recipe.write_text(
+            "benchmark:\n"
+            "  framework: custom\n"
+            f"  benchmark_script: {script}\n"
+            f"  inferencex_path: {self.tmp / 'InferenceX@abc123'}\n",
+            encoding="utf-8",
+        )
+
+        self.assertEqual(
+            rx.apply_bench_launcher({"launch_recipe": str(recipe), "framework": "custom"}),
+            "native",
+        )
+        self.assertNotIn("MAGPIE_LAUNCH_SCRIPT", os.environ)
+
     # -- the recipe's checkout is host-local; the handoff's usually is not ---- #
     def _checkout(self, name, script="vllm_mi355x.sh"):
         """A usable InferenceX checkout that no recipe points at."""

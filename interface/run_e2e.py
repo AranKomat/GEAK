@@ -1107,11 +1107,18 @@ def _magpie_script_from_recipe(h: dict) -> str:
         # Mirror the orchestrator's own lookup: top level first, then
         # subdirectories (its checkouts keep some scripts under single_node/ /
         # multi_node/).
-        candidates = [benchmarks / name]
-        try:
-            candidates.extend(sorted(benchmarks.rglob(name)))
-        except OSError:
-            pass
+        script_path = Path(name)
+        if script_path.is_absolute():
+            # Scriptable/custom benchmark recipes carry the exact mounted
+            # script path instead of an InferenceX-relative filename. Passing
+            # that absolute path to Path.rglob raises NotImplementedError.
+            candidates = [script_path]
+        else:
+            candidates = [benchmarks / script_path]
+            try:
+                candidates.extend(sorted(benchmarks.rglob(name)))
+            except OSError:
+                pass
         for candidate in candidates:
             if not candidate.is_file():
                 continue
