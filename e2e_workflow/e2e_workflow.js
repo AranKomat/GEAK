@@ -1035,9 +1035,9 @@ async function safeAgent(prompt, opts, tries = 3) {
       if (r) return r;
       lastErr = 'null/empty result';
     } catch (e) { lastErr = String(e); }
-    log(`agent[${(opts && opts.label) || '?'}] attempt ${i + 1}/${tries} failed: ${String(lastErr).slice(0, 160)}`);
+    log(`agent[${(opts && opts.label) || '?'}] attempt ${i + 1}/${tries} failed: ${String(lastErr).slice(0, 2000)}`);
   }
-  log(`agent[${(opts && opts.label) || '?'}] DEGRADED to null after ${tries} tries (${String(lastErr).slice(0, 120)})`);
+  log(`agent[${(opts && opts.label) || '?'}] DEGRADED to null after ${tries} tries (${String(lastErr).slice(0, 500)})`);
   return null;
 }
 
