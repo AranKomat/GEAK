@@ -270,6 +270,15 @@ class TestMapArgs(_RunE2ECase):
         )
         self.assertNotIn("time_budget_s", ps_zero)
 
+    def test_target_summary_uses_existing_task_channel(self):
+        ps = rx.map_args(
+            self._handoff(
+                eval_dir=str(self.tmp / "e2e_target"),
+                target_summary="Prioritize the measured GEMM heads.",
+            )
+        )
+        self.assertEqual(ps["task"], "Prioritize the measured GEMM heads.")
+
     def test_unparseable_fidelity_knobs_are_dropped_not_raised(self):
         """A junk max_model_len/mem_fraction must degrade to the adapter default,
         never abort the run before it starts."""
@@ -464,6 +473,23 @@ class TestBenchClient(_RunE2ECase):
             )
         self.assertEqual(client, "native")
         self.assertEqual(err.getvalue(), "")
+
+    def test_custom_auto_preserves_script_client_and_exports_script(self):
+        recipe = self.tmp / "custom.yaml"
+        script = self.tmp / "bench.sh"
+        script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        recipe.write_text(
+            f"benchmark:\n  framework: custom\n  benchmark_script: {script}\n",
+            encoding="utf-8",
+        )
+        client = rx.apply_bench_client({
+            "framework": "custom",
+            "bench_client": "auto",
+            "inferencex_path": "/opt/inferencex",
+            "launch_recipe": str(recipe),
+        })
+        self.assertEqual(client, "native")
+        self.assertEqual(os.environ["CUSTOM_BENCH_SCRIPT"], str(script))
 
 
 class TestBenchLauncher(_RunE2ECase):
@@ -751,6 +777,29 @@ class TestBenchLauncher(_RunE2ECase):
             blob.split(b"\0")[:-1],
             [b"NUM_WARMUPS=8", expected_path, b"VLLM_ROCM_USE_AITER=1"],
         )
+
+    def test_custom_launcher_materializes_recorded_workload_environment(self):
+        recipe = self.tmp / "custom.with_envs.yaml"
+        recipe.write_text(
+            "benchmark:\n"
+            "  framework: custom\n"
+            "  envs:\n"
+            "    A3_BATCH_CAP: '16'\n"
+            "    FRAMEWORK_REPO_PATH: /workspace/framework\n"
+            "    ROCR_VISIBLE_DEVICES: '0'\n"
+            "  benchmark_script: /workspace/bench/custom.sh\n",
+            encoding="utf-8",
+        )
+        launcher = rx.apply_bench_launcher({
+            "launch_recipe": str(recipe),
+            "framework": "custom",
+            "eval_dir": str(self.tmp / "eval-custom"),
+        })
+        self.assertEqual(launcher, "native")
+        blob = Path(os.environ["RECIPE_ENV_FILE"]).read_bytes()
+        self.assertIn(b"A3_BATCH_CAP=16\0", blob)
+        self.assertIn(b"FRAMEWORK_REPO_PATH=/workspace/framework\0", blob)
+        self.assertNotIn(b"ROCR_VISIBLE_DEVICES=0", blob)
 
     def test_missing_path_components_are_dropped_from_replay(self):
         """A host-local venv prefix that is gone on this box must not lead PATH."""

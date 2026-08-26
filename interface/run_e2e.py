@@ -328,6 +328,12 @@ def map_args(h: dict, timeout_s: int | None = None) -> dict:
         "apply_to_original": "true",
         "exp_root": h["exp_root"],
     }
+    target_summary = str(h.get("target_summary") or "").strip()
+    if target_summary:
+        # ``task`` is GEAK's existing operator-guidance channel.  It is carried
+        # into the head-kernel and milestone lanes without changing their
+        # measured admission or acceptance gates.
+        ps_args["task"] = target_summary
     if effective is not None:
         ps_args["effective_config_digest"] = effective.digest
     # Forward the orchestrator's HARD wall-clock budget (the same timeout_s this
@@ -568,10 +574,17 @@ def apply_bench_client(h: dict) -> str:
     environment so every ``bench_e2e.sh`` invocation the agents make inherits it.
     """
     requested = str(h.get("bench_client", "auto") or "auto").strip().lower()
+    backend = str(h.get("framework", "sglang") or "sglang").strip().lower()
     ix_path = str(h.get("inferencex_path") or os.environ.get("INFERENCEX_PATH", "")).strip()
     if ix_path:
         os.environ["INFERENCEX_PATH"] = ix_path
-    if requested == "auto":
+    if requested == "auto" and backend == "custom":
+        # InferenceX's client speaks the OpenAI text-serving protocol.  A
+        # scriptable workload owns its complete request/quality contract, so an
+        # available InferenceX checkout must not displace it merely because the
+        # caller requested automatic client selection.
+        client = "native"
+    elif requested == "auto":
         client = "inferencex" if ix_path else "native"
     else:
         client = requested
@@ -582,6 +595,15 @@ def apply_bench_client(h: dict) -> str:
         )
         client = "native"
     os.environ["BENCH_CLIENT"] = client
+    if backend == "custom":
+        fields = _recipe_fields(str(h.get("launch_recipe") or ""))
+        script = str(
+            h.get("custom_benchmark_script")
+            or fields.get("benchmark_script")
+            or os.environ.get("CUSTOM_BENCH_SCRIPT", "")
+        ).strip()
+        if script:
+            os.environ["CUSTOM_BENCH_SCRIPT"] = script
     return client
 
 
@@ -1193,7 +1215,15 @@ def apply_bench_launcher(h: dict) -> str:
     # gpu-mem-util is deliberately NOT forwarded the same way: no handoff has
     # ever carried mem_fraction, and the script's 0.95 default IS the recipe we
     # are trying to match.
-    if launcher == "magpie":
+    if backend == "custom":
+        # The custom adapter launches the complete workload script itself, but
+        # that script still needs the exact environment recorded by the
+        # orchestrator's launch recipe.  Materialise the same NUL-delimited
+        # replay file used by the Magpie launcher; custom.sh consumes it without
+        # eval or lossy word splitting.
+        replay, owned = _recipe_launch_env(h)
+        _export_recipe_env(h, replay, owned, "launch_recipe")
+    elif launcher == "magpie":
         replay, owned = _recipe_launch_env(h)
         _export_recipe_env(h, replay, owned, source)
 
