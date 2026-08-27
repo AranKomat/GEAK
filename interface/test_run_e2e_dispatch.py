@@ -793,6 +793,7 @@ class TestBenchLauncher(_RunE2ECase):
         launcher = rx.apply_bench_launcher({
             "launch_recipe": str(recipe),
             "framework": "custom",
+            "inferencex_path": str(self.tmp / "InferenceX"),
             "eval_dir": str(self.tmp / "eval-custom"),
         })
         self.assertEqual(launcher, "native")
@@ -800,6 +801,29 @@ class TestBenchLauncher(_RunE2ECase):
         self.assertIn(b"A3_BATCH_CAP=16\0", blob)
         self.assertIn(b"FRAMEWORK_REPO_PATH=/workspace/framework\0", blob)
         self.assertNotIn(b"ROCR_VISIBLE_DEVICES=0", blob)
+
+    def test_absolute_magpie_script_is_resolved_without_recursive_glob(self):
+        script_dir = self.tmp / "absolute-benchmark"
+        script_dir.mkdir()
+        script = script_dir / "vllm_mi300x.sh"
+        script.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        (script_dir / "benchmark_lib.sh").write_text("# helpers\n", encoding="utf-8")
+        recipe = self.tmp / "absolute-script.yaml"
+        recipe.write_text(
+            "benchmark:\n"
+            "  framework: vllm\n"
+            f"  inferencex_path: {self.tmp / 'InferenceX'}\n"
+            f"  benchmark_script: {script}\n",
+            encoding="utf-8",
+        )
+
+        launcher = rx.apply_bench_launcher({
+            "launch_recipe": str(recipe),
+            "framework": "vllm",
+        })
+
+        self.assertEqual(launcher, "magpie")
+        self.assertEqual(os.environ["MAGPIE_LAUNCH_SCRIPT"], str(script))
 
     def test_missing_path_components_are_dropped_from_replay(self):
         """A host-local venv prefix that is gone on this box must not lead PATH."""

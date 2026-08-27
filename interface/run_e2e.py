@@ -1093,6 +1093,14 @@ def _magpie_script_from_recipe(h: dict) -> str:
     name = fields.get("benchmark_script", "")
     if not name:
         return ""
+    script_path = Path(name)
+    if script_path.is_absolute():
+        if (
+            script_path.is_file()
+            and (script_path.parent / "benchmark_lib.sh").is_file()
+        ):
+            return str(script_path)
+        return ""
     seen: set[str] = set()
     for root in (
         fields.get("inferencex_path", ""),
@@ -1176,7 +1184,7 @@ def apply_bench_launcher(h: dict) -> str:
             or ""
         ).strip()
         source = "env"
-    if not script:
+    if not script and backend in _MAGPIE_BACKENDS:
         script = _magpie_script_from_recipe(h)
         source = "launch_recipe"
     if script:
